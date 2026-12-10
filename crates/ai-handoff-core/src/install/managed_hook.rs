@@ -27,6 +27,17 @@ pub const AGENT_CLAUDE: &str = "claude-code";
 /// Agent slug carried by Codex hooks (`--agent codex`).
 pub const AGENT_CODEX: &str = "codex";
 
+// PowerShell treats typographic apostrophes as string delimiters as well.
+const POWERSHELL_SINGLE_QUOTES: [&str; 5] = ["'", "‘", "’", "‚", "‛"];
+
+pub(super) fn escape_powershell_path(path: &str) -> String {
+    POWERSHELL_SINGLE_QUOTES
+        .into_iter()
+        .fold(path.to_owned(), |path, quote| {
+            path.replace(quote, &quote.repeat(2))
+        })
+}
+
 /// Host lifecycle event names and their matching `ai-handoff hook` arguments.
 pub const MANAGED_EVENTS: [(&str, &str); 4] = [
     ("SessionStart", "session-start"),
@@ -109,7 +120,22 @@ pub fn inner_hook_is_managed(hook: &Value, agent: &str, event_arg: &str) -> bool
             tokens.extend(args.into_iter().map(str::to_string));
             tokens
         }
-        None => split_command_line(command),
+        None => {
+            if agent == AGENT_CODEX {
+                if let Some(path_and_args) = command.trim().strip_prefix("& '") {
+                    let suffix = format!("' hook {event_arg} --agent codex");
+                    return path_and_args.strip_suffix(&suffix).is_some_and(|path| {
+                        let exe = POWERSHELL_SINGLE_QUOTES
+                            .into_iter()
+                            .fold(path.to_owned(), |path, quote| {
+                                path.replace(&quote.repeat(2), quote)
+                            });
+                        escape_powershell_path(&exe) == path && is_ai_handoff_exe(&exe)
+                    });
+                }
+            }
+            split_command_line(command)
+        }
     };
     tokens_are_managed(&tokens, agent, event_arg)
 }
@@ -145,11 +171,7 @@ fn tokens_are_managed(tokens: &[String], agent: &str, event_arg: &str) -> bool {
 fn is_ai_handoff_exe(program: &str) -> bool {
     let normalized = program.replace('\\', "/");
     let file = normalized.rsplit('/').next().unwrap_or_default();
-    let stem = match file.len().checked_sub(4) {
-        Some(cut) if file[cut..].eq_ignore_ascii_case(".exe") => &file[..cut],
-        _ => file,
-    };
-    stem.eq_ignore_ascii_case("ai-handoff")
+    file.eq_ignore_ascii_case("ai-handoff") || file.eq_ignore_ascii_case("ai-handoff.exe")
 }
 
 /// Split a command string into tokens, treating a double-quoted run as one
@@ -240,6 +262,17 @@ mod tests {
             AGENT_CODEX,
             "stop"
         ));
+    }
+
+    #[test]
+    fn unmarked_powershell_hook_must_be_the_exact_managed_invocation() {
+        let hook = |command| json!({"type": "command", "command": command});
+        let valid = hook(r"& 'C:\O''Brien $tools\ai-handoff.exe' hook stop --agent codex");
+        assert!(inner_hook_is_managed(&valid, AGENT_CODEX, "stop"));
+        assert!(!inner_hook_is_managed(&valid, AGENT_CODEX, "post-tool-use"));
+        assert!(!inner_hook_is_managed(&valid, AGENT_CLAUDE, "stop"));
+        let unrelated = hook(r"& 'C:\user.ps1'; & 'C:\ai-handoff.exe' hook stop --agent codex");
+        assert!(!inner_hook_is_managed(&unrelated, AGENT_CODEX, "stop"));
     }
 
     #[test]

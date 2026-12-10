@@ -2,9 +2,15 @@ use super::managed_hook::{without_managed_inner_hooks, AGENT_CODEX, MANAGED_EVEN
 
 /// Build the shell command string for a managed hook.
 ///
-/// Format: `"<exe>" hook <event_arg> --agent codex`
 pub fn managed_command(exe: &str, event_arg: &str) -> String {
-    format!("\"{}\" hook {} --agent codex", exe, event_arg)
+    if cfg!(windows) {
+        // Codex runs Windows desktop hooks in PowerShell. A quoted path
+        // needs the call operator, and single quotes keep the path literal.
+        let exe = super::managed_hook::escape_powershell_path(exe);
+        format!("& '{exe}' hook {event_arg} --agent codex")
+    } else {
+        format!("\"{exe}\" hook {event_arg} --agent codex")
+    }
 }
 
 /// Apply our managed hooks into `existing` JSON (or a blank object when `None`).
@@ -114,6 +120,29 @@ pub fn remove(existing: &str) -> serde_json::Result<String> {
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_command_parses_as_powershell_with_a_literal_path() {
+        let exe = r"C:\Program Files\O'Brien’s $tools\ai-handoff.exe";
+        let command = managed_command(exe, "stop");
+        // Parse the actual generated command without launching the user's hook.
+        let parser = r"$tokens = $null; $errors = $null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:AI_HANDOFF_TEST_HOOK, [ref]$tokens, [ref]$errors); if ($errors) { $errors | Out-String | Write-Error; exit 1 }";
+        let output = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", parser])
+            .env("AI_HANDOFF_TEST_HOOK", &command)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{command}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            command,
+            r"& 'C:\Program Files\O''Brien’’s $tools\ai-handoff.exe' hook stop --agent codex"
+        );
+    }
 
     #[test]
     fn apply_inserts_four_managed_hooks_idempotently() {
