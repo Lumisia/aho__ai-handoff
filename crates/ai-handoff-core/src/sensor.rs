@@ -9,6 +9,18 @@ pub struct TriggerUsage {
     pub resets_at_ms: Option<i64>,
 }
 
+/// An observation of the five-hour allowance from the current hook session.
+/// Unlike general trigger readings, these keep their original observation time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScopedFiveHourUsage {
+    pub used_percent: f64,
+    pub resets_at_ms: i64,
+    pub captured_at_ms: i64,
+}
+
+const FIVE_HOUR_MS: i64 = 5 * 60 * 60 * 1000;
+const RESET_CLOCK_TOLERANCE_MS: i64 = 1000;
+
 pub fn used_percent_from_jsonl(path: &Path) -> Option<f64> {
     let text = std::fs::read_to_string(path).ok()?;
     text.lines()
@@ -30,6 +42,10 @@ fn parse_used_percent_line(line: &str) -> Option<f64> {
 
 pub fn codex_trigger_usage_from_jsonl(path: &Path, now_ms: i64) -> Option<TriggerUsage> {
     let text = std::fs::read_to_string(path).ok()?;
+    codex_trigger_usage_from_rollout(&text, path, now_ms)
+}
+
+fn codex_trigger_usage_from_rollout(text: &str, path: &Path, now_ms: i64) -> Option<TriggerUsage> {
     let latest = text
         .lines()
         .rev()
@@ -68,7 +84,7 @@ fn trigger_window_usage(
     let resets_at_ms = reset_at_ms(window, captured_at);
     // Even without a reported reset, a five-hour-old observation cannot
     // establish that the current window is over its threshold.
-    let expires = resets_at_ms.unwrap_or_else(|| captured_at.saturating_add(5 * 60 * 60 * 1000));
+    let expires = resets_at_ms.unwrap_or_else(|| captured_at.saturating_add(FIVE_HOUR_MS));
     (expires > now_ms).then_some(TriggerUsage {
         used_percent,
         resets_at_ms,
@@ -78,11 +94,7 @@ fn trigger_window_usage(
 /// `rate_limits` carried directly by a Codex hook input, either under
 /// `payload.rate_limits` (rollout record shape) or top-level `rate_limits`.
 pub fn codex_trigger_usage_from_raw(raw: &Value, now_ms: i64) -> Option<TriggerUsage> {
-    let rate_limits = raw
-        .get("payload")
-        .and_then(|payload| payload.get("rate_limits"))
-        .or_else(|| raw.get("rate_limits"))?;
-    let window = rate_limits.get("primary")?;
+    let window = raw_rate_limits(raw)?.get("primary")?;
     trigger_window_usage(
         window,
         window.get("used_percent")?.as_f64()?,
@@ -96,16 +108,107 @@ pub fn codex_trigger_usage_from_raw(raw: &Value, now_ms: i64) -> Option<TriggerU
 /// `used_percentage`, so it cannot share the Codex `primary.used_percent`
 /// parser.
 pub fn claude_trigger_usage_from_raw(raw: &Value, now_ms: i64) -> Option<TriggerUsage> {
-    let rate_limits = raw
-        .get("payload")
-        .and_then(|payload| payload.get("rate_limits"))
-        .or_else(|| raw.get("rate_limits"))?;
-    let window = rate_limits.get("five_hour")?;
-    let used_percent = window
+    let window = raw_rate_limits(raw)?.get("five_hour")?;
+    trigger_window_usage(window, claude_used_percent(window)?, now_ms, now_ms)
+}
+
+fn raw_rate_limits(raw: &Value) -> Option<&Value> {
+    raw.pointer("/payload/rate_limits")
+        .or_else(|| raw.get("rate_limits"))
+}
+
+fn claude_used_percent(window: &Value) -> Option<f64> {
+    window
         .get("used_percentage")
         .or_else(|| window.get("used_percent"))?
-        .as_f64()?;
-    trigger_window_usage(window, used_percent, now_ms, now_ms)
+        .as_f64()
+}
+
+fn observation_timestamp(raw: &Value) -> Option<i64> {
+    raw.get("timestamp")
+        .or_else(|| raw.pointer("/payload/timestamp"))
+        .and_then(absolute_epoch_ms)
+}
+
+fn scoped_usage(
+    used_percent: f64,
+    resets_at_ms: i64,
+    captured_at_ms: i64,
+    now_ms: i64,
+) -> Option<ScopedFiveHourUsage> {
+    ((0.0..=100.0).contains(&used_percent)
+        && captured_at_ms > 0
+        && captured_at_ms <= now_ms
+        && now_ms.saturating_sub(captured_at_ms) <= FIVE_HOUR_MS
+        && resets_at_ms > now_ms
+        && resets_at_ms.saturating_sub(captured_at_ms) <= FIVE_HOUR_MS + RESET_CLOCK_TOLERANCE_MS)
+        .then_some(ScopedFiveHourUsage {
+            used_percent,
+            resets_at_ms,
+            captured_at_ms,
+        })
+}
+
+fn codex_main_five_hour(rate_limits: &Value) -> Option<&Value> {
+    if rate_limits.get("limit_id")?.as_str()? != "codex" {
+        return None;
+    }
+    let window = rate_limits.get("primary")?;
+    (window.get("window_minutes")?.as_u64()? == 300).then_some(window)
+}
+
+fn codex_scoped_five_hour_usage(
+    window: &Value,
+    captured_at_ms: i64,
+    now_ms: i64,
+) -> Option<ScopedFiveHourUsage> {
+    scoped_usage(
+        window.get("used_percent")?.as_f64()?,
+        absolute_reset_at_ms(window)?,
+        captured_at_ms,
+        now_ms,
+    )
+}
+
+fn claude_scoped_five_hour_from_raw(raw: &Value, now_ms: i64) -> Option<ScopedFiveHourUsage> {
+    let window = raw_rate_limits(raw)?.get("five_hour")?;
+    scoped_usage(
+        claude_used_percent(window)?,
+        absolute_reset_at_ms(window)?,
+        observation_timestamp(raw)?,
+        now_ms,
+    )
+}
+
+fn codex_rollout_session_id(text: &str) -> Option<String> {
+    // A supplied transcript path or matching filename does not assert the
+    // rollout belongs to this session. Codex writes its identity in the header.
+    let header: Value =
+        serde_json::from_str(text.lines().find(|line| !line.trim().is_empty())?).ok()?;
+    if header.get("type")?.as_str()? != "session_meta" {
+        return None;
+    }
+    header.pointer("/payload/id")?.as_str().map(str::to_owned)
+}
+
+fn codex_scoped_five_hour_from_rollout(text: &str, now_ms: i64) -> Option<ScopedFiveHourUsage> {
+    let latest = text
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|item| {
+            item.get("type").and_then(Value::as_str) == Some("event_msg")
+                && item.pointer("/payload/type").and_then(Value::as_str) == Some("token_count")
+                && item
+                    .pointer("/payload/rate_limits")
+                    .and_then(codex_main_five_hour)
+                    .is_some()
+        })?;
+    codex_scoped_five_hour_usage(
+        codex_main_five_hour(latest.pointer("/payload/rate_limits")?)?,
+        latest.get("timestamp").and_then(absolute_epoch_ms)?,
+        now_ms,
+    )
 }
 
 /// The Codex rollout roots: `<CODEX_HOME>/sessions` and
@@ -171,7 +274,7 @@ where
 }
 
 /// Where a Codex usage sample came from, or why every source yielded nothing.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CodexUsageResolution {
     pub usage: Option<TriggerUsage>,
     /// `"raw-rate-limits"`, `"transcript-path"`, `"session-rollout"`, or
@@ -182,6 +285,41 @@ pub struct CodexUsageResolution {
     pub rollout_path: Option<PathBuf>,
     /// Why each source failed, in resolution order, when `usage` is `None`.
     pub unknown_reasons: Vec<&'static str>,
+    /// A separately verified reading from the current session. The latest
+    /// rollout fallback can provide trigger usage but cannot advance its window.
+    pub scoped_five_hour: Option<ScopedFiveHourUsage>,
+}
+
+impl CodexUsageResolution {
+    fn read_rollout(
+        &mut self,
+        path: &Path,
+        source: &'static str,
+        session_id: Option<&str>,
+        now_ms: i64,
+    ) -> bool {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        if self.usage.is_none() {
+            if let Some(usage) = codex_trigger_usage_from_rollout(&text, path, now_ms) {
+                self.usage = Some(usage);
+                self.source = Some(source);
+                self.rollout_path = Some(path.to_path_buf());
+            }
+        }
+        let scoped_to_session = session_id.is_some_and(|session_id| {
+            codex_rollout_session_id(&text).as_deref() == Some(session_id)
+        });
+        if scoped_to_session && self.scoped_five_hour.is_none() {
+            self.scoped_five_hour = codex_scoped_five_hour_from_rollout(&text, now_ms);
+        }
+        scoped_to_session
+    }
+
+    fn complete(&self) -> bool {
+        self.usage.is_some() && self.scoped_five_hour.is_some()
+    }
 }
 
 /// Resolve the Codex five-hour usage for a hook event. The hook input is not
@@ -199,99 +337,83 @@ pub fn resolve_codex_trigger_usage(
     cached_rollout: Option<&Path>,
     now_ms: i64,
 ) -> CodexUsageResolution {
-    let mut reasons = Vec::new();
-
-    match codex_trigger_usage_from_raw(raw, now_ms) {
-        Some(usage) => {
-            return CodexUsageResolution {
-                usage: Some(usage),
-                source: Some("raw-rate-limits"),
-                rollout_path: None,
-                unknown_reasons: Vec::new(),
-            }
-        }
-        None => reasons.push("no-raw-rate-limits"),
+    let session_id = session_id.map(str::trim).filter(|id| !id.is_empty());
+    let usage = codex_trigger_usage_from_raw(raw, now_ms);
+    let mut result = CodexUsageResolution {
+        usage,
+        source: usage.map(|_| "raw-rate-limits"),
+        ..Default::default()
+    };
+    if session_id.is_some() {
+        result.scoped_five_hour = raw_rate_limits(raw)
+            .and_then(codex_main_five_hour)
+            .zip(observation_timestamp(raw))
+            .and_then(|(window, captured_at_ms)| {
+                codex_scoped_five_hour_usage(window, captured_at_ms, now_ms)
+            });
+    }
+    if result.complete() || (result.usage.is_some() && session_id.is_none()) {
+        return result;
     }
 
+    let mut reasons = vec!["no-raw-rate-limits"];
     match transcript_path {
-        Some(path) => match codex_trigger_usage_from_jsonl(path, now_ms) {
-            Some(usage) => {
-                return CodexUsageResolution {
-                    usage: Some(usage),
-                    source: Some("transcript-path"),
-                    rollout_path: Some(path.to_path_buf()),
-                    unknown_reasons: Vec::new(),
-                }
+        Some(path) => {
+            let scoped = result.read_rollout(path, "transcript-path", session_id, now_ms);
+            if result.usage.is_some()
+                && (result.scoped_five_hour.is_some() || scoped || session_id.is_none())
+            {
+                return result;
             }
-            None => reasons.push("transcript-no-rate-limits"),
-        },
+            if result.usage.is_none() {
+                reasons.push("transcript-no-rate-limits");
+            }
+        }
         None => reasons.push("no-transcript-path"),
     }
 
-    let Some(session_id) = session_id.filter(|sid| !sid.is_empty()) else {
-        reasons.push("no-session-id");
-        return latest_codex_rollout_resolution(sessions_dirs, now_ms, reasons);
-    };
-    let rollout = cached_rollout
-        .filter(|path| path.is_file())
-        .map(Path::to_path_buf)
-        .or_else(|| find_codex_rollout(sessions_dirs, session_id));
-    match rollout {
-        Some(path) => match codex_trigger_usage_from_jsonl(&path, now_ms) {
-            Some(usage) => CodexUsageResolution {
-                usage: Some(usage),
-                source: Some("session-rollout"),
-                rollout_path: Some(path),
-                unknown_reasons: Vec::new(),
-            },
-            None => {
-                reasons.push("rollout-no-rate-limits");
-                latest_codex_rollout_resolution(sessions_dirs, now_ms, reasons)
-            }
-        },
-        None => {
-            reasons.push("session-rollout-not-found");
-            latest_codex_rollout_resolution(sessions_dirs, now_ms, reasons)
-        }
-    }
-}
-
-fn latest_codex_rollout_resolution(
-    sessions_dirs: &[PathBuf],
-    now_ms: i64,
-    mut reasons: Vec<&'static str>,
-) -> CodexUsageResolution {
-    match find_latest_codex_rollout(sessions_dirs) {
-        Some(path) => match codex_trigger_usage_from_jsonl(&path, now_ms) {
-            Some(usage) => CodexUsageResolution {
-                usage: Some(usage),
-                source: Some("latest-rollout"),
-                rollout_path: Some(path),
-                unknown_reasons: Vec::new(),
-            },
-            None => {
-                reasons.push("latest-rollout-no-rate-limits");
-                CodexUsageResolution {
-                    usage: None,
-                    source: None,
-                    rollout_path: Some(path),
-                    unknown_reasons: reasons,
+    if let Some(session_id) = session_id {
+        let rollout = cached_rollout
+            .filter(|path| path.is_file())
+            .map(Path::to_path_buf)
+            .or_else(|| find_codex_rollout(sessions_dirs, session_id));
+        match rollout {
+            Some(path) => {
+                if Some(path.as_path()) != transcript_path {
+                    result.read_rollout(&path, "session-rollout", Some(session_id), now_ms);
+                }
+                if result.usage.is_none() {
+                    reasons.push("rollout-no-rate-limits");
                 }
             }
-        },
-        None => {
-            reasons.push("latest-rollout-not-found");
-            CodexUsageResolution {
-                usage: None,
-                source: None,
-                rollout_path: None,
-                unknown_reasons: reasons,
+            None => {
+                reasons.push("session-rollout-not-found");
             }
         }
+    } else {
+        reasons.push("no-session-id");
     }
+    if result.usage.is_some() {
+        return result;
+    }
+
+    match find_latest_codex_rollout(sessions_dirs) {
+        Some(path) => {
+            result.read_rollout(&path, "latest-rollout", None, now_ms);
+            if result.usage.is_none() {
+                result.rollout_path = Some(path);
+                reasons.push("latest-rollout-no-rate-limits");
+            }
+        }
+        None => reasons.push("latest-rollout-not-found"),
+    }
+    if result.usage.is_none() {
+        result.unknown_reasons = reasons;
+    }
+    result
 }
 
-fn reset_at_ms(window: &Value, now_ms: i64) -> Option<i64> {
+fn absolute_reset_at_ms(window: &Value) -> Option<i64> {
     for key in [
         "resets_at_ms",
         "reset_at_ms",
@@ -310,7 +432,13 @@ fn reset_at_ms(window: &Value, now_ms: i64) -> Option<i64> {
             }
         }
     }
+    None
+}
 
+fn reset_at_ms(window: &Value, now_ms: i64) -> Option<i64> {
+    if let Some(reset) = absolute_reset_at_ms(window) {
+        return Some(reset);
+    }
     for key in ["resets_in_ms", "reset_in_ms", "reset_after_ms"] {
         if let Some(ms) = window.get(key).and_then(numeric_value) {
             let delta = ms.max(0.0).round() as i64;
@@ -510,6 +638,35 @@ pub fn claude_used_percent_for_trigger(now_ms: i64) -> Option<f64> {
     claude_trigger_usage(now_ms).map(|usage| usage.used_percent)
 }
 
+/// Read only the current Claude session's official five-hour observation.
+/// The ordinary trigger may still use the freshest sample from any session.
+pub fn claude_scoped_five_hour_usage(
+    raw: &Value,
+    session_id: Option<&str>,
+    now_ms: i64,
+) -> Option<ScopedFiveHourUsage> {
+    let session_id = session_id.filter(|id| !id.trim().is_empty())?;
+    let path = crate::paths::rate_limits_dir().join(format!("{}.json", sha256_hex(session_id)));
+    let statusline = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|sample| {
+            if sample.get("session_id")?.as_str()? != session_id {
+                return None;
+            }
+            scoped_usage(
+                sample.get("used_percent")?.as_f64()?,
+                sample.get("resets_at").and_then(absolute_epoch_ms)?,
+                sample.get("captured_at")?.as_i64()?,
+                now_ms,
+            )
+        });
+    [claude_scoped_five_hour_from_raw(raw, now_ms), statusline]
+        .into_iter()
+        .flatten()
+        .max_by_key(|sample| sample.captured_at_ms)
+}
+
 /// Scan all `*.json` files in `paths::rate_limits_dir()` and return the
 /// freshest valid `ClaudeUsage` sample.
 ///
@@ -610,6 +767,163 @@ pub fn read_claude_rate_limit(freshness_ms: i64, now_ms: i64) -> Option<ClaudeUs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_scoped_usage_prefers_matching_main_five_hour_rollout() {
+        let dir = tempfile::tempdir().unwrap();
+        let now_ms = 1_750_000_100_000;
+        let captured_at_ms = now_ms - 1000;
+        let reset_at_ms = now_ms + 60_000;
+        let transcript = dir.path().join("rollout-other.jsonl");
+        let own = dir.path().join("rollout-current.jsonl");
+        let rate_limit = |bucket, window, used| {
+            serde_json::json!({
+                "type": "event_msg", "timestamp": captured_at_ms,
+                "payload": {"type": "token_count", "rate_limits": {
+                    "limit_id": bucket,
+                    "primary": {
+                        "window_minutes": window, "used_percent": used,
+                        "resets_at_ms": reset_at_ms,
+                    },
+                }},
+            })
+        };
+        let write = |path: &Path, id, rows: Vec<Value>| {
+            let mut lines =
+                vec![serde_json::json!({"type":"session_meta", "payload":{"id":id}}).to_string()];
+            lines.extend(rows.iter().map(Value::to_string));
+            std::fs::write(path, lines.join("\n")).unwrap();
+        };
+        write(&transcript, "other", vec![rate_limit("codex", 300, 88)]);
+        write(
+            &own,
+            "current",
+            vec![
+                rate_limit("codex", 300, 5),
+                rate_limit("codex_model", 300, 91),
+                rate_limit("codex", 10080, 93),
+            ],
+        );
+        let raw = serde_json::json!({});
+        let roots = [dir.path().to_path_buf()];
+        let resolution = resolve_codex_trigger_usage(
+            &raw,
+            Some(&transcript),
+            Some("current"),
+            &roots,
+            None,
+            now_ms,
+        );
+        assert_eq!(resolution.source, Some("transcript-path"));
+        assert_eq!(resolution.usage.unwrap().used_percent, 88.0);
+        assert_eq!(
+            resolution.scoped_five_hour,
+            Some(ScopedFiveHourUsage {
+                used_percent: 5.0,
+                resets_at_ms: reset_at_ms,
+                captured_at_ms,
+            })
+        );
+
+        let resolution =
+            resolve_codex_trigger_usage(&raw, Some(&own), Some("missing"), &roots, None, now_ms);
+        assert_eq!(resolution.usage.unwrap().used_percent, 93.0);
+        assert!(resolution.scoped_five_hour.is_none());
+        let resolution = resolve_codex_trigger_usage(&raw, None, None, &roots, None, now_ms);
+        assert_eq!(resolution.source, Some("latest-rollout"));
+        assert!(resolution.usage.is_some());
+        assert!(resolution.scoped_five_hour.is_none());
+
+        for invalid_reset in [
+            Value::Null,
+            serde_json::json!(now_ms - 1),
+            serde_json::json!(captured_at_ms + FIVE_HOUR_MS + RESET_CLOCK_TOLERANCE_MS + 1),
+        ] {
+            let mut latest = rate_limit("codex", 300, 1);
+            latest["payload"]["rate_limits"]["primary"]["resets_at_ms"] = invalid_reset;
+            write(&own, "current", vec![rate_limit("codex", 300, 89), latest]);
+            let resolution =
+                resolve_codex_trigger_usage(&raw, Some(&own), Some("current"), &[], None, now_ms);
+            assert!(
+                resolution.scoped_five_hour.is_none(),
+                "an incomplete or invalid latest observation must not restore an older sample"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_scoped_usage_requires_explicit_capture_time_and_confirmed_bucket() {
+        let now_ms = 1_750_000_100_000;
+        let mut raw = serde_json::json!({
+            "rate_limits": {"limit_id":"codex", "primary": {
+                "window_minutes":300, "used_percent":4.0,
+                "resets_at_ms":now_ms + 60_000,
+            }},
+        });
+        let resolve = |raw: &Value, sid: Option<&str>| {
+            resolve_codex_trigger_usage(raw, None, sid, &[], None, now_ms)
+        };
+        assert!(resolve(&raw, Some("session")).usage.is_some());
+        assert!(resolve(&raw, Some("session")).scoped_five_hour.is_none());
+        raw["timestamp"] = serde_json::json!(now_ms + 1);
+        assert!(resolve(&raw, Some("session")).scoped_five_hour.is_none());
+        raw["timestamp"] = serde_json::json!(now_ms - 1);
+        assert_eq!(
+            resolve(&raw, Some("session"))
+                .scoped_five_hour
+                .unwrap()
+                .captured_at_ms,
+            now_ms - 1
+        );
+        assert!(resolve(&raw, None).scoped_five_hour.is_none());
+        raw["rate_limits"]["limit_id"] = serde_json::json!("codex_model");
+        assert!(resolve(&raw, Some("session")).scoped_five_hour.is_none());
+    }
+
+    #[test]
+    fn claude_scoped_usage_reads_only_the_matching_statusline_sample() {
+        let _guard = crate::test_support::env_lock();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("AI_HANDOFF_HOME", home.path());
+        let now_ms = 1_750_000_100_000;
+        let resets_at = serde_json::json!((now_ms + 60_000) / 1000);
+        let own = make_input(
+            Some("current"),
+            Some(serde_json::json!(5.0)),
+            Some(resets_at.clone()),
+        );
+        let other = make_input(
+            Some("other"),
+            Some(serde_json::json!(91.0)),
+            Some(resets_at),
+        );
+        assert!(record_claude_rate_limit(&own, now_ms - 2000));
+        assert!(record_claude_rate_limit(&other, now_ms - 1000));
+        let raw = serde_json::json!({});
+        assert_eq!(claude_trigger_usage(now_ms).unwrap().used_percent, 91.0);
+        assert_eq!(
+            claude_scoped_five_hour_usage(&raw, Some("current"), now_ms),
+            Some(ScopedFiveHourUsage {
+                used_percent: 5.0,
+                resets_at_ms: now_ms + 60_000,
+                captured_at_ms: now_ms - 2000,
+            })
+        );
+        assert!(claude_scoped_five_hour_usage(&raw, None, now_ms).is_none());
+        assert!(claude_scoped_five_hour_usage(&raw, Some("unknown"), now_ms).is_none());
+        let sample_file =
+            |session| crate::paths::rate_limits_dir().join(format!("{}.json", sha256_hex(session)));
+        std::fs::copy(sample_file("other"), sample_file("current")).unwrap();
+        assert!(claude_scoped_five_hour_usage(&raw, Some("current"), now_ms).is_none());
+        let delayed_reset = make_input(
+            Some("delayed"),
+            Some(serde_json::json!(6.0)),
+            Some(serde_json::json!((now_ms + FIVE_HOUR_MS + 2000) / 1000)),
+        );
+        assert!(record_claude_rate_limit(&delayed_reset, now_ms));
+        assert!(claude_scoped_five_hour_usage(&raw, Some("delayed"), now_ms).is_none());
+        std::env::remove_var("AI_HANDOFF_HOME");
+    }
 
     // -----------------------------------------------------------------------
     // Codex JSONL tests (unchanged)

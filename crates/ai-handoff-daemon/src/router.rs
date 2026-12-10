@@ -1,5 +1,8 @@
 use crate::{
-    checkpoint_episode::{EpisodeState, EpisodeStore, UserDecision},
+    checkpoint_episode::{
+        same_usage_window, supports_session_scope, Episode, EpisodeState, EpisodeStore,
+        UsageObservation, UsageObservationOutcome, UserDecision,
+    },
     dedupe::{dedupe_key, Deduper},
     store::{
         find_pending, list_pending, mark_consumed, pending_for, save_capsule,
@@ -18,8 +21,8 @@ use ai_handoff_core::{
     hook_event::{normalize, HookEventKind},
     redaction::redact,
     sensor::{
-        claude_trigger_usage, claude_trigger_usage_from_raw, codex_sessions_dirs,
-        resolve_codex_trigger_usage, TriggerUsage,
+        claude_scoped_five_hour_usage, claude_trigger_usage, claude_trigger_usage_from_raw,
+        codex_sessions_dirs, resolve_codex_trigger_usage, TriggerUsage,
     },
     trigger::{evaluate_trigger, TriggerAction, TriggerMode},
 };
@@ -29,8 +32,9 @@ use ai_handoff_ipc::{
 };
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub struct Router {
@@ -219,7 +223,7 @@ impl Handler for Router {
                     let capsule = build_capsule(
                         &payload,
                         &project_id,
-                        &normalized.cwd,
+                        Some(&normalized.cwd),
                         normalized.session_id.clone(),
                         normalized.agent.as_canonical_str(),
                     );
@@ -234,13 +238,14 @@ impl Handler for Router {
                         return degraded(&req.request_id, store_error_reason(&error));
                     }
                     let now_ms = Utc::now().timestamp_millis();
-                    let session_id = normalized.session_id.as_deref().unwrap_or(&project_id);
-                    let checkpoint_episode_id = match self.checkpoint_episodes.find_active(
-                        normalized.agent.as_canonical_str(),
-                        &project_id,
-                        session_id,
-                        now_ms,
-                    ) {
+                    let checkpoint_episode_id = match self
+                        .checkpoint_episodes
+                        .find_active_in_project(
+                            normalized.agent.as_canonical_str(),
+                            &project_id,
+                            normalized.session_id.as_deref(),
+                            now_ms,
+                        ) {
                         Ok(Some(episode)) if episode.state == EpisodeState::CapsulePending => {
                             if let Err(error) = self.checkpoint_episodes.commit_capsule(
                                 &episode.episode_id,
@@ -296,20 +301,54 @@ impl Router {
         event: HookEventKind,
     ) -> Option<Response> {
         let now_ms = Utc::now().timestamp_millis();
-        let session_id = normalized.session_id.as_deref().unwrap_or(project_id);
+        let session_id = normalized.session_id.as_deref();
         let agent = normalized.agent.as_canonical_str();
-        let episode = match self
+        let active = match self
             .checkpoint_episodes
-            .find_active(agent, project_id, session_id, now_ms)
+            .active_episodes(agent, project_id, session_id, now_ms)
         {
-            Ok(episode) => episode?,
+            Ok(active) => active,
             Err(error) => {
                 crate::log_daemon(&format!("checkpoint episode lookup failed: {error}"));
                 return None;
             }
         };
+        let mut episode = active.first()?;
+        // Older versions could offer several questions in the same session.
+        // Codex returns a question ID. Claude answers are keyed by the
+        // question text, so use the event project to resolve legacy duplicates.
+        if active.len() > 1 {
+            let answered = active.iter().find(|candidate| {
+                (normalized.agent == AgentKind::Codex || candidate.key.project_id == project_id)
+                    && matches!(
+                        candidate.state,
+                        EpisodeState::AwaitingDecision | EpisodeState::AskIssued
+                    )
+                    && native_capsule_decision(normalized, event, &candidate.episode_id).is_some()
+            });
+            if normalized.agent == AgentKind::ClaudeCode
+                && event == HookEventKind::PostToolUse
+                && normalized.tool_name.as_deref() == Some("AskUserQuestion")
+                && answered.is_none()
+            {
+                return None;
+            }
+            episode = answered
+                .or_else(|| {
+                    active.iter().find(|candidate| {
+                        candidate.key.project_id == project_id
+                            && matches!(
+                                candidate.state,
+                                EpisodeState::CapsuleCommitted
+                                    | EpisodeState::Skipped
+                                    | EpisodeState::ResumeIssued
+                            )
+                    })
+                })
+                .unwrap_or(episode);
+        }
 
-        let resolved = config::resolve(&config::load(), project_id);
+        let resolved = config::resolve(&config::load(), &episode.key.project_id);
         if !resolved.enabled || resolved.mode != TriggerMode::Ask {
             return None;
         }
@@ -381,7 +420,7 @@ impl Router {
 
         if episode.state == EpisodeState::CapsulePending && event == HookEventKind::UserPromptSubmit
         {
-            let context = render_episode_checkpoint_context(agent, &episode);
+            let context = render_episode_checkpoint_context(agent, episode);
             return Some(Self::ok(
                 req,
                 hook_context(event, &context),
@@ -470,13 +509,15 @@ impl Router {
         event: HookEventKind,
     ) -> (Value, Value) {
         let now_ms = Utc::now().timestamp_millis();
-        let (usage, usage_source, usage_unknown) = match normalized.agent {
+        let session_id = normalized.session_id.as_deref();
+        let (usage, usage_source, usage_unknown, scoped_usage) = match normalized.agent {
             // Claude usage comes from statusline samples (a sample whose 5h
             // window is still open is a valid lower bound); the Claude
             // transcript JSONL has no rate-limit payload.
             AgentKind::ClaudeCode => {
+                let scoped = claude_scoped_five_hour_usage(&normalized.raw, session_id, now_ms);
                 if let Some(usage) = claude_trigger_usage_from_raw(&normalized.raw, now_ms) {
-                    (Some(usage), Some("raw-rate-limits"), Vec::new())
+                    (Some(usage), Some("raw-rate-limits"), Vec::new(), scoped)
                 } else {
                     let usage = claude_trigger_usage(now_ms);
                     let source = usage.is_some().then_some("claude-statusline");
@@ -485,11 +526,10 @@ impl Router {
                     } else {
                         vec!["no-raw-rate-limits"]
                     };
-                    (usage, source, unknown)
+                    (usage, source, unknown, scoped)
                 }
             }
             AgentKind::Codex => {
-                let session_id = normalized.session_id.as_deref();
                 let cached = session_id.and_then(|sid| {
                     self.codex_rollouts
                         .lock()
@@ -520,6 +560,7 @@ impl Router {
                     resolution.usage,
                     resolution.source,
                     resolution.unknown_reasons,
+                    resolution.scoped_five_hour,
                 )
             }
         };
@@ -535,9 +576,65 @@ impl Router {
         // even when the provider is slow. Use cached reset data if available.
         let mut usage = usage;
         let mut usage_source = usage_source;
-        let needs_provider = should_consult_provider(mode, usage, resolved.threshold);
-        let wants_cached_reset =
-            mode == TriggerMode::Ask && usage.is_some_and(|sample| sample.resets_at_ms.is_none());
+        let agent = normalized.agent.as_canonical_str();
+        let mut rollover_detected = false;
+        let rollover_reset = if mode == TriggerMode::Ask && session_id.is_some() {
+            let window = (|| -> anyhow::Result<_> {
+                let observation = if let Some(sample) = scoped_usage {
+                    Some(self.checkpoint_episodes.observe_usage(
+                        agent,
+                        project_id,
+                        session_id,
+                        UsageObservation {
+                            stream_id: &usage_stream_id(&normalized.agent),
+                            captured_at_ms: sample.captured_at_ms,
+                            resets_at_ms: sample.resets_at_ms,
+                            used_percent: sample.used_percent,
+                            threshold: resolved.threshold,
+                        },
+                        now_ms,
+                    )?)
+                } else {
+                    None
+                };
+                let reset = self
+                    .checkpoint_episodes
+                    .accepted_rollover_reset(agent, project_id, session_id, now_ms)?;
+                Ok((reset, observation))
+            })();
+            match window {
+                Ok((reset, observation)) => {
+                    rollover_detected = observation == Some(UsageObservationOutcome::RolledOver);
+                    if let Some(reset) = reset {
+                        usage = scoped_usage
+                            .filter(|sample| {
+                                observation != Some(UsageObservationOutcome::Stale)
+                                    && same_usage_window(sample.resets_at_ms, reset)
+                            })
+                            .map(|sample| TriggerUsage {
+                                used_percent: sample.used_percent,
+                                resets_at_ms: Some(sample.resets_at_ms),
+                            });
+                        usage_source = usage.map(|_| "session-five-hour");
+                    }
+                    reset
+                }
+                Err(error) => {
+                    crate::log_daemon(&format!("checkpoint usage window lookup failed: {error}"));
+                    return (
+                        json!({}),
+                        json!({ "trigger_reason": "checkpoint-window-unavailable" }),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let needs_provider =
+            rollover_reset.is_none() && should_consult_provider(mode, usage, resolved.threshold);
+        let wants_cached_reset = rollover_reset.is_none()
+            && mode == TriggerMode::Ask
+            && usage.is_some_and(|sample| sample.resets_at_ms.is_none());
         if needs_provider || wants_cached_reset {
             let request_path =
                 ai_handoff_core::paths::requests_dir().join(format!("{}.json", req.request_id));
@@ -548,6 +645,17 @@ impl Router {
             if track_delivery && !request_path.is_file() {
                 return (json!({}), json!({ "trigger_reason": "hook-timeout" }));
             }
+            // A high reading from a different window cannot fill in a fresh
+            // reading for a known window. Keep the fallback for older hosts
+            // that do not report enough metadata to identify their window.
+            let provider = provider.filter(|provider| {
+                mode != TriggerMode::Ask
+                    || scoped_usage.is_none_or(|scoped| {
+                        provider
+                            .resets_at_ms
+                            .is_some_and(|reset| same_usage_window(scoped.resets_at_ms, reset))
+                    })
+            });
             if let Some(provider) = provider {
                 let unanchored_history = usage_source != Some("raw-rate-limits")
                     && usage.is_some_and(|local| local.resets_at_ms.is_none())
@@ -585,7 +693,8 @@ impl Router {
                 let episode_result = self.checkpoint_episodes.offer_question(
                     normalized.agent.as_canonical_str(),
                     project_id,
-                    normalized.session_id.as_deref().unwrap_or(project_id),
+                    normalized.session_id.as_deref(),
+                    Some(&normalized.cwd),
                     usage.and_then(|sample| sample.resets_at_ms),
                     now_ms,
                 );
@@ -625,11 +734,13 @@ impl Router {
                             );
                             let mut output =
                                 trigger_hook_output(event, TriggerAction::Ask, &context);
-                            if normalized.agent == AgentKind::Codex
-                                && event == HookEventKind::PostToolUse
-                            {
-                                output["reason"] =
-                                    json!(trigger_question_feedback(cfg.capsule.language));
+                            if normalized.agent == AgentKind::Codex {
+                                let feedback = trigger_question_feedback(cfg.capsule.language);
+                                output["reason"] = json!(if event == HookEventKind::Stop {
+                                    codex_stop_feedback_with_instructions(&feedback, &context)
+                                } else {
+                                    feedback
+                                });
                             }
                             output
                         }
@@ -675,6 +786,7 @@ impl Router {
                 "trigger_reason": outcome.reason,
                 "trigger_fired": fired,
                 "trigger_suppressed": suppressed,
+                "early_rollover_detected": rollover_detected,
                 "trigger_expires_at_ms": trigger_expires_at_ms,
                 "checkpoint_episode_id": checkpoint_episode_id,
                 "checkpoint_episode_error": checkpoint_episode_error,
@@ -733,6 +845,24 @@ impl Router {
     }
 }
 
+fn usage_stream_id(agent: &AgentKind) -> String {
+    let identity = match agent {
+        AgentKind::ClaudeCode => account::claude_identity(),
+        AgentKind::Codex => account::codex_identity(),
+    };
+    // The sensor already restricted the reading to this host session and its
+    // main five-hour bucket. Fold in any locally available login identifiers
+    // so a known account or workspace change cannot rearm the old question.
+    let mut hash = Sha256::new();
+    if let Some(identity) = identity {
+        for value in [identity.account_id, identity.email, identity.plan_type] {
+            hash.update(value.unwrap_or_default().trim().to_ascii_lowercase());
+            hash.update([0]);
+        }
+    }
+    format!("{:x}", hash.finalize())
+}
+
 /// Keep the synchronous lookup on the fallback path for missing or low usage.
 fn should_consult_provider(mode: TriggerMode, local: Option<TriggerUsage>, threshold: f64) -> bool {
     mode != TriggerMode::Off && local.is_none_or(|sample| sample.used_percent < threshold)
@@ -769,6 +899,25 @@ fn fetch_provider_trigger_usage(agent: account::Agent) -> Option<TriggerUsage> {
     })
 }
 
+fn checkpoint_destination<'a>(
+    episode: Option<&'a Episode>,
+    project_id: &'a str,
+    cwd: &'a Path,
+) -> (&'a str, Option<&'a Path>) {
+    match episode {
+        Some(episode) => {
+            // An older episode has no recorded cwd. A different project is
+            // never a source for its workspace snapshot or project label.
+            let offer_cwd = episode
+                .offer_cwd
+                .as_deref()
+                .or_else(|| (episode.key.project_id == project_id).then_some(cwd));
+            (&episode.key.project_id, offer_cwd)
+        }
+        None => (project_id, Some(cwd)),
+    }
+}
+
 fn handle_checkpoint(req: &ai_handoff_ipc::protocol::Request, episodes: &EpisodeStore) -> Response {
     let raw = raw_with_request_fallbacks(req);
     let cwd = raw
@@ -787,16 +936,30 @@ fn handle_checkpoint(req: &ai_handoff_ipc::protocol::Request, episodes: &Episode
         .map(str::trim)
         .filter(|id| !id.is_empty());
     let mut source_session = req.session_id.clone();
-    let mut episode_id = None;
+    let mut checkpoint = None;
     if let Some(selector) = episode_selector {
         let lookup = if selector == "current" {
             let Some(session_id) = source_session
                 .as_deref()
-                .filter(|id| agent == "codex" && !id.is_empty())
+                .filter(|id| agent == "codex" && !id.trim().is_empty())
             else {
                 return degraded(&req.request_id, "checkpoint_session_unavailable");
             };
-            episodes.find_active(&agent, &project_id, session_id, now.timestamp_millis())
+            let active = episodes
+                .active_episodes(
+                    &agent,
+                    &project_id,
+                    Some(session_id),
+                    now.timestamp_millis(),
+                )
+                .map(|mut active| {
+                    active.retain(|episode| episode.state != EpisodeState::Detected);
+                    active
+                });
+            if active.as_ref().is_ok_and(|active| active.len() > 1) {
+                return degraded(&req.request_id, "checkpoint_episode_ambiguous");
+            }
+            active.map(|active| active.into_iter().next())
         } else {
             episodes.get(selector)
         };
@@ -809,11 +972,24 @@ fn handle_checkpoint(req: &ai_handoff_ipc::protocol::Request, episodes: &Episode
             }
         };
         let resolved_id = episode.episode_id.as_str();
-        if episode.key.project_id != project_id
-            || episode.key.agent != agent
-            || source_session
-                .as_ref()
-                .is_some_and(|id| id != &episode.key.session_id)
+        let same_project = episode.key.project_id == project_id;
+        let (expected_session, caller_session) = if supports_session_scope(&agent) {
+            (
+                episode.key.session_id.trim(),
+                source_session.as_deref().map(str::trim),
+            )
+        } else {
+            (episode.key.session_id.as_str(), source_session.as_deref())
+        };
+        let same_session = caller_session == Some(expected_session);
+        let project_fallback = episode.uses_project_as_session();
+        let can_cross_project = supports_session_scope(&agent)
+            && same_session
+            && !expected_session.is_empty()
+            && !project_fallback;
+        if episode.key.agent != agent
+            || (caller_session.is_some() && !same_session && !(same_project && project_fallback))
+            || (!same_project && !can_cross_project)
         {
             return degraded(&req.request_id, "checkpoint_episode_scope_mismatch");
         }
@@ -829,7 +1005,7 @@ fn handle_checkpoint(req: &ai_handoff_ipc::protocol::Request, episodes: &Episode
         if episode.key.reset_at_ms <= now.timestamp_millis() {
             return degraded(&req.request_id, "checkpoint_episode_expired");
         }
-        let trigger = config::resolve(&config::load(), &project_id);
+        let trigger = config::resolve(&config::load(), &episode.key.project_id);
         if !trigger.enabled || trigger.mode == TriggerMode::Off {
             return degraded(&req.request_id, "checkpoint_trigger_disabled");
         }
@@ -849,8 +1025,8 @@ fn handle_checkpoint(req: &ai_handoff_ipc::protocol::Request, episodes: &Episode
             EpisodeState::CapsulePending => {}
             _ => return degraded(&req.request_id, "checkpoint_episode_not_pending"),
         }
-        source_session = Some(episode.key.session_id);
-        episode_id = Some(episode.episode_id);
+        source_session = Some(episode.key.session_id.clone());
+        checkpoint = Some(episode);
     }
     let message = raw
         .get("message")
@@ -868,17 +1044,23 @@ fn handle_checkpoint(req: &ai_handoff_ipc::protocol::Request, episodes: &Episode
             obj.insert("goal".to_string(), json!(message));
         }
     }
-    let mut capsule = build_capsule(&payload, &project_id, &cwd, source_session, &agent);
+    let (save_project, save_cwd) = checkpoint_destination(checkpoint.as_ref(), &project_id, &cwd);
+    let mut capsule = build_capsule(&payload, save_project, save_cwd, source_session, &agent);
     capsule.capsule_id = new_capsule_id(now);
     capsule.created_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
 
-    let _ = save_project_label(&project_id, &cwd);
+    if let Some(cwd) = save_cwd {
+        let _ = save_project_label(save_project, cwd);
+    }
+    let episode_id = checkpoint
+        .as_ref()
+        .map(|episode| episode.episode_id.as_str());
     let save_result = checkpoint_format_override(&raw)
         .map(|format| save_capsule_with_format(&capsule, format))
         .unwrap_or_else(|| save_capsule(&capsule));
     match save_result {
         Ok(path) => {
-            if let Some(episode_id) = episode_id.as_deref() {
+            if let Some(episode_id) = episode_id {
                 if let Err(error) =
                     episodes.commit_capsule(episode_id, &capsule.capsule_id, now.timestamp_millis())
                 {
@@ -1278,6 +1460,17 @@ fn trigger_question_feedback(language: config::Language) -> String {
     format!("**{question}**\n\n{yes} / {no} / {other}")
 }
 
+fn codex_stop_feedback_with_instructions(feedback: &str, instructions: &str) -> String {
+    // Codex uses the Stop reason as both the Markdown feedback and the raw
+    // continuation prompt. An unused link reference carries the instructions
+    // in the prompt without adding visible text to the rendered feedback.
+    let title = instructions
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], " ");
+    format!("{feedback}\n\n[ai-handoff-instructions]: <> \"{title}\"")
+}
+
 fn codex_question_guide_key(
     project_id: &str,
     session_id: &str,
@@ -1584,7 +1777,7 @@ fn extract_capsule_payload(raw: &Value) -> Option<Value> {
 fn build_capsule(
     payload: &Value,
     project_id: &str,
-    cwd: &std::path::Path,
+    cwd: Option<&Path>,
     session_id: Option<String>,
     source_agent: &str,
 ) -> Capsule {
@@ -1647,7 +1840,7 @@ fn build_capsule(
         next_prompt,
         // Collected by the daemon itself, never taken from the agent payload,
         // so the consuming side can trust it for drift detection.
-        workspace: workspace_snapshot(cwd),
+        workspace: cwd.and_then(workspace_snapshot),
         redaction: RedactionMeta {
             applied: redacted,
             ruleset: "default-v2".to_string(),
@@ -1871,7 +2064,8 @@ mod tests {
             .offer_question(
                 &key.agent,
                 &key.project_id,
-                &key.session_id,
+                Some(&key.session_id),
+                None,
                 Some(key.reset_at_ms),
                 Utc::now().timestamp_millis(),
             )
@@ -1989,7 +2183,7 @@ mod tests {
                 "summary": "added token ghp_abcdefghijklmnopqrstuvwxyz0123"
             }]
         });
-        let capsule = build_capsule(&payload, "projX", cwd.path(), None, "codex");
+        let capsule = build_capsule(&payload, "projX", Some(cwd.path()), None, "codex");
 
         let summary = capsule.files[0].summary.as_deref().unwrap();
         assert!(!summary.contains("ghp_"), "secret leaked: {summary}");
@@ -3333,6 +3527,445 @@ mod tests {
     }
 
     #[test]
+    fn claude_can_answer_and_save_in_the_original_project_after_moving() {
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let original = tempfile::tempdir().unwrap();
+        let moved = tempfile::tempdir().unwrap();
+        std::env::set_var("AI_HANDOFF_HOME", home.path());
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[triggers.five_hour]\nmode = \"ask\"\nthreshold_percent = 65\n",
+        )
+        .unwrap();
+        let reset = Utc::now().timestamp_millis() + 60_000;
+        let usage =
+            json!({"rate_limits":{"five_hour":{"used_percentage":65,"resets_at_ms":reset}}});
+        let first = Router::new().handle(&request(
+            "claude-offer",
+            "stop",
+            "claude-code",
+            original.path(),
+            usage.clone(),
+        ));
+        assert_eq!(first.diagnostics["trigger_fired"], true);
+        let episode_id = first.diagnostics["checkpoint_episode_id"].as_str().unwrap();
+        let router = Router::new();
+        let after_move = router.handle(&request(
+            "claude-moved",
+            "stop",
+            "claude-code",
+            moved.path(),
+            usage,
+        ));
+        assert_eq!(after_move.diagnostics["trigger_suppressed"], true);
+        assert_eq!(after_move.diagnostics["checkpoint_episode_id"], episode_id);
+
+        let question = trigger_prompt_copy(config::Language::En).question;
+        let answered = router.handle(&request(
+            "claude-answer",
+            "post-tool-use",
+            "claude-code",
+            moved.path(),
+            json!({"tool_name":"AskUserQuestion", "tool_response":{"answers":{(question):"Yes"}}}),
+        ));
+        assert_eq!(answered.diagnostics["checkpoint_episode_id"], episode_id);
+        assert_eq!(
+            answered.diagnostics["checkpoint_episode_state"],
+            "capsule_pending"
+        );
+
+        let mut save = request(
+            "claude-save-moved",
+            "checkpoint",
+            "claude-code",
+            moved.path(),
+            json!({"goal":"Claude save after moving", "_ai_handoff_episode_id":episode_id}),
+        );
+        save.kind = "checkpoint".into();
+        save.session_id = Some("different-session".into());
+        assert_eq!(
+            router.handle(&save).warnings,
+            ["checkpoint_episode_scope_mismatch"]
+        );
+        save.session_id = None;
+        assert_eq!(
+            router.handle(&save).warnings,
+            ["checkpoint_episode_scope_mismatch"]
+        );
+        save.session_id = Some("s1".into());
+        let saved = router.handle(&save);
+        assert_eq!(saved.hook_stdout["saved"], true);
+        assert_eq!(saved.diagnostics["checkpoint_episode_id"], episode_id);
+        let capsules = list_pending(&fingerprint(original.path()));
+        assert_eq!(capsules.len(), 1);
+        assert_eq!(capsules[0].summary.goal, "Claude save after moving");
+        assert!(list_pending(&fingerprint(moved.path())).is_empty());
+        std::env::remove_var("AI_HANDOFF_HOME");
+    }
+
+    #[test]
+    fn codex_question_and_answer_follow_the_original_project() {
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let original = tempfile::tempdir().unwrap();
+        let moved = tempfile::tempdir().unwrap();
+        assert!(run_git(original.path(), &["init", "-b", "original"]));
+        assert!(run_git(original.path(), &["config", "user.name", "Test"]));
+        assert!(run_git(
+            original.path(),
+            &["config", "user.email", "test@example.com"]
+        ));
+        assert!(run_git(
+            original.path(),
+            &["commit", "--allow-empty", "--no-gpg-sign", "-m", "initial"]
+        ));
+        let original_project = fingerprint(original.path());
+        let moved_project = fingerprint(moved.path());
+        assert_ne!(original_project, moved_project);
+
+        std::env::set_var("AI_HANDOFF_HOME", home.path());
+        let config_path = home.path().join("config.toml");
+        let config = "[triggers.five_hour]\nmode = \"ask\"\n";
+        std::fs::write(&config_path, config).unwrap();
+        let reset = Utc::now().timestamp_millis() + 600_000;
+        let usage = json!({"rate_limits":{"primary":{"used_percent":90,"resets_at_ms":reset}}});
+        let first = Router::new().handle(&request(
+            "offer",
+            "stop",
+            "codex",
+            original.path(),
+            usage.clone(),
+        ));
+        assert_eq!(first.diagnostics["trigger_fired"], true);
+        let episode_id = first.diagnostics["checkpoint_episode_id"].as_str().unwrap();
+
+        let restarted = Router::new();
+        let second = restarted.handle(&request("moved", "stop", "codex", moved.path(), usage));
+        assert_eq!(second.hook_stdout, json!({}));
+        assert_eq!(second.diagnostics["trigger_suppressed"], true);
+        assert_eq!(second.diagnostics["checkpoint_episode_id"], episode_id);
+
+        std::fs::write(
+            config_path,
+            format!("{config}[project_overrides.\"{moved_project}\".triggers.five_hour]\nmode = \"off\"\n"),
+        )
+        .unwrap();
+        let answered = restarted.handle(&request(
+            "answer",
+            "post-tool-use",
+            "codex",
+            moved.path(),
+            json!({
+                "tool_name":"request_user_input",
+                "tool_response":{"answers":{(episode_id.replace('-', "_")):{"answers":["Yes"]}}}
+            }),
+        ));
+        assert_eq!(answered.diagnostics["checkpoint_episode_id"], episode_id);
+        assert_eq!(
+            answered.diagnostics["checkpoint_episode_state"],
+            "capsule_pending"
+        );
+
+        let mut save = request(
+            "save-moved",
+            "checkpoint",
+            "codex",
+            moved.path(),
+            json!({"goal":"save to the original project", "_ai_handoff_episode_id":episode_id}),
+        );
+        save.kind = "checkpoint".into();
+        save.session_id = Some("different-session".into());
+        assert_eq!(
+            restarted.handle(&save).warnings,
+            ["checkpoint_episode_scope_mismatch"]
+        );
+        save.session_id = None;
+        assert_eq!(
+            restarted.handle(&save).warnings,
+            ["checkpoint_episode_scope_mismatch"]
+        );
+        save.session_id = Some("s1".into());
+        let saved = restarted.handle(&save);
+        assert_eq!(saved.hook_stdout["saved"], true);
+        assert_eq!(saved.diagnostics["checkpoint_episode_id"], episode_id);
+        save.raw_hook_input["_ai_handoff_episode_id"] = json!("current");
+        let retry = Router::new().handle(&save);
+        assert_eq!(retry.hook_stdout["episode_reused"], true);
+        assert_eq!(
+            retry.hook_stdout["capsule_id"],
+            saved.hook_stdout["capsule_id"]
+        );
+
+        let capsules = list_pending(&original_project);
+        assert_eq!(capsules.len(), 1);
+        assert_eq!(capsules[0].summary.goal, "save to the original project");
+        assert_eq!(
+            capsules[0].workspace.as_ref().unwrap().branch.as_deref(),
+            Some("original")
+        );
+        assert!(list_pending(&moved_project).is_empty());
+        std::env::remove_var("AI_HANDOFF_HOME");
+    }
+
+    #[test]
+    fn codex_current_keeps_legacy_offer_project_when_original_cwd_is_unavailable() {
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let moved = tempfile::tempdir().unwrap();
+        std::env::set_var("AI_HANDOFF_HOME", home.path());
+        let router = Router::new();
+        let now = Utc::now().timestamp_millis();
+        let original_project = "legacy-original";
+        let episode = router
+            .checkpoint_episodes
+            .begin_or_load(
+                crate::checkpoint_episode::EpisodeKey {
+                    agent: "codex".into(),
+                    project_id: original_project.into(),
+                    session_id: "s1".into(),
+                    reset_at_ms: now + 60_000,
+                },
+                now,
+            )
+            .unwrap();
+        router
+            .checkpoint_episodes
+            .record_decision(&episode.episode_id, UserDecision::Save, now)
+            .unwrap();
+
+        let mut save = request(
+            "legacy-moved",
+            "checkpoint",
+            "codex",
+            moved.path(),
+            json!({"goal":"legacy offer", "_ai_handoff_episode_id":"current"}),
+        );
+        save.kind = "checkpoint".into();
+        let response = router.handle(&save);
+        assert_eq!(response.hook_stdout["saved"], true);
+        assert_eq!(
+            response.diagnostics["checkpoint_episode_id"],
+            episode.episode_id
+        );
+        let capsules = list_pending(original_project);
+        assert_eq!(capsules.len(), 1);
+        assert!(capsules[0].workspace.is_none());
+        assert!(list_pending(&fingerprint(moved.path())).is_empty());
+        std::env::remove_var("AI_HANDOFF_HOME");
+    }
+
+    #[test]
+    fn codex_legacy_duplicate_offers_require_a_specific_episode() {
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let original = tempfile::tempdir().unwrap();
+        let moved = tempfile::tempdir().unwrap();
+        std::env::set_var("AI_HANDOFF_HOME", home.path());
+        let router = Router::new();
+        let store = &router.checkpoint_episodes;
+        let now = Utc::now().timestamp_millis();
+        let legacy = |cwd, created_at_ms| {
+            let episode = store
+                .begin_or_load(
+                    crate::checkpoint_episode::EpisodeKey {
+                        agent: "codex".into(),
+                        project_id: fingerprint(cwd),
+                        session_id: "s1".into(),
+                        reset_at_ms: now + 60_000,
+                    },
+                    created_at_ms,
+                )
+                .unwrap();
+            write_legacy_ask(store, &episode.episode_id);
+            episode
+        };
+        let first = legacy(original.path(), now - 1);
+        let second = legacy(moved.path(), now);
+        let mut save = request(
+            "legacy-duplicate",
+            "checkpoint",
+            "codex",
+            moved.path(),
+            json!({"goal":"legacy offer", "_ai_handoff_episode_id":"current"}),
+        );
+        save.kind = "checkpoint".into();
+        assert_eq!(
+            router.handle(&save).warnings,
+            ["checkpoint_episode_ambiguous"]
+        );
+        let answered = router.handle(&request(
+            "legacy-answer",
+            "post-tool-use",
+            "codex",
+            moved.path(),
+            json!({"tool_name":"request_user_input", "tool_response":{
+                "answers":{(second.episode_id.replace('-', "_")):{"answers":["Yes"]}}
+            }}),
+        ));
+        assert_eq!(
+            answered.diagnostics["checkpoint_episode_id"],
+            second.episode_id
+        );
+        assert_eq!(
+            store.get(&first.episode_id).unwrap().unwrap().state,
+            EpisodeState::AskIssued
+        );
+        save.raw_hook_input["_ai_handoff_episode_id"] = json!(second.episode_id);
+        assert_eq!(router.handle(&save).hook_stdout["saved"], true);
+        let resumed = router.handle(&request(
+            "legacy-resume",
+            "stop",
+            "codex",
+            moved.path(),
+            json!({}),
+        ));
+        assert_eq!(
+            resumed.diagnostics["checkpoint_episode_id"],
+            second.episode_id
+        );
+        assert_eq!(
+            resumed.diagnostics["checkpoint_episode_state"],
+            "resume_issued"
+        );
+        std::env::remove_var("AI_HANDOFF_HOME");
+    }
+
+    #[test]
+    fn codex_untagged_stop_capsule_uses_current_project_without_committing_another_offer() {
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let original = tempfile::tempdir().unwrap();
+        let moved = tempfile::tempdir().unwrap();
+        std::env::set_var("AI_HANDOFF_HOME", home.path());
+        let router = Router::new();
+        let original_project = fingerprint(original.path());
+        let now = Utc::now().timestamp_millis();
+        let (episode, issued) = router
+            .checkpoint_episodes
+            .offer_question(
+                "codex",
+                &original_project,
+                Some("s1"),
+                Some(original.path()),
+                Some(now + 60_000),
+                now,
+            )
+            .unwrap();
+        assert!(issued);
+        router
+            .checkpoint_episodes
+            .record_decision(&episode.episode_id, UserDecision::Save, now)
+            .unwrap();
+
+        let response = Router::new().handle(&request(
+            "save-fenced-moved", "stop", "codex", moved.path(),
+            json!({"last_assistant_message":"```ai-handoff-capsule\n{\"goal\":\"fenced save\"}\n```"}),
+        ));
+        assert_eq!(response.diagnostics["capsule_saved"], true);
+        assert!(response.diagnostics["checkpoint_episode_id"].is_null());
+        let capsules = list_pending(&fingerprint(moved.path()));
+        assert_eq!(capsules.len(), 1);
+        assert_eq!(capsules[0].summary.goal, "fenced save");
+        assert!(list_pending(&original_project).is_empty());
+        let episode = router
+            .checkpoint_episodes
+            .get(&episode.episode_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(episode.state, EpisodeState::CapsulePending);
+        std::env::remove_var("AI_HANDOFF_HOME");
+    }
+
+    #[test]
+    fn codex_offer_without_hook_session_accepts_explicit_save_only_in_original_project() {
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let original = tempfile::tempdir().unwrap();
+        let moved = tempfile::tempdir().unwrap();
+        std::env::set_var("AI_HANDOFF_HOME", home.path());
+        let router = Router::new();
+        let reset = Utc::now().timestamp_millis() + 60_000;
+        let mut stop = request(
+            "no-hook-session",
+            "stop",
+            "codex",
+            original.path(),
+            json!({"rate_limits":{"primary":{"used_percent":90,"resets_at_ms":reset}}}),
+        );
+        stop.session_id = None;
+        let offered = router.handle(&stop);
+        assert_eq!(offered.diagnostics["trigger_fired"], true);
+        let episode_id = offered.diagnostics["checkpoint_episode_id"]
+            .as_str()
+            .unwrap();
+        let mut save = request(
+            "save-project-fallback",
+            "checkpoint",
+            "codex",
+            moved.path(),
+            json!({"goal":"same project fallback", "_ai_handoff_episode_id":episode_id}),
+        );
+        save.kind = "checkpoint".into();
+        assert_eq!(
+            router.handle(&save).warnings,
+            ["checkpoint_episode_scope_mismatch"]
+        );
+        save.cwd = stop.cwd;
+        let saved = router.handle(&save);
+        assert_eq!(saved.hook_stdout["saved"], true);
+        assert_eq!(saved.diagnostics["checkpoint_episode_id"], episode_id);
+        std::env::remove_var("AI_HANDOFF_HOME");
+    }
+
+    #[test]
+    fn codex_current_saves_after_a_host_only_answer_in_another_project() {
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let original = tempfile::tempdir().unwrap();
+        let moved = tempfile::tempdir().unwrap();
+        std::env::set_var("AI_HANDOFF_HOME", home.path());
+        let router = Router::new();
+        let guide = router.handle(&request(
+            "guide",
+            "user-prompt",
+            "codex",
+            original.path(),
+            json!({}),
+        ));
+        assert!(guide.hook_stdout["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("--episode current"));
+        let reset = Utc::now().timestamp_millis() + 60_000;
+        let offered = router.handle(&request(
+            "offer-with-guide",
+            "stop",
+            "codex",
+            original.path(),
+            json!({"rate_limits":{"primary":{"used_percent":90,"resets_at_ms":reset}}}),
+        ));
+        assert_eq!(offered.diagnostics["trigger_fired"], true);
+        let mut save = request(
+            "host-save-current",
+            "checkpoint",
+            "codex",
+            moved.path(),
+            json!({"goal":"host-only answer", "_ai_handoff_episode_id":"current"}),
+        );
+        save.kind = "checkpoint".into();
+        let saved = Router::new().handle(&save);
+        assert_eq!(saved.hook_stdout["saved"], true);
+        assert_eq!(
+            saved.diagnostics["checkpoint_episode_id"],
+            offered.diagnostics["checkpoint_episode_id"]
+        );
+        assert_eq!(list_pending(&fingerprint(original.path())).len(), 1);
+        assert!(list_pending(&fingerprint(moved.path())).is_empty());
+        std::env::remove_var("AI_HANDOFF_HOME");
+    }
+
+    #[test]
     fn native_question_answers_and_unrelated_chat_stay_scoped_to_the_offer() {
         let _guard = env_lock();
         let home = tempfile::tempdir().unwrap();
@@ -3429,7 +4062,14 @@ mod tests {
         let project = fingerprint(cwd.path());
         let (episode, _) = router
             .checkpoint_episodes
-            .offer_question("codex", &project, "s1", None, Utc::now().timestamp_millis())
+            .offer_question(
+                "codex",
+                &project,
+                Some("s1"),
+                None,
+                None,
+                Utc::now().timestamp_millis(),
+            )
             .unwrap();
         let mut save = request(
             "save",
@@ -3519,6 +4159,50 @@ mod tests {
             json!({})
         );
         std::env::remove_var("AI_HANDOFF_HOME");
+    }
+
+    #[test]
+    fn codex_first_stop_keeps_question_in_feedback_and_instructions_in_markdown_reference() {
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        std::env::set_var("AI_HANDOFF_HOME", home.path());
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[triggers.five_hour]\nmode = \"ask\"\n[capsule]\nlanguage = \"ko\"\n",
+        )
+        .unwrap();
+        let first = Router::new().handle(&request(
+            "first",
+            "stop",
+            "codex",
+            cwd.path(),
+            json!({"rate_limits":{"primary":{"used_percent":80}}}),
+        ));
+        let next = Router::new().handle(&request(
+            "next",
+            "stop",
+            "codex",
+            cwd.path(),
+            json!({"rate_limits":{"primary":{"used_percent":80}}}),
+        ));
+        std::env::remove_var("AI_HANDOFF_HOME");
+
+        assert_eq!(first.hook_stdout["decision"], "block");
+        let reason = first.hook_stdout["reason"].as_str().unwrap();
+        let (feedback, reference) = reason
+            .rsplit_once("\n\n")
+            .expect("feedback with a non-rendered reference definition");
+        assert_eq!(
+            feedback,
+            "**5시간 한도 임계치에 도달했습니다. 캡슐을 저장하시겠습니까?**\n\n네 / 아니오 / 기타"
+        );
+        assert!(reference.starts_with("[ai-handoff-instructions]: <> \""));
+        assert!(reference.ends_with('"'));
+        assert!(reference.contains("request_user_input_async"));
+        assert!(reference.contains(r#"[\"네\", \"아니오\"]"#));
+        assert!(reference.contains("--episode episode-"));
+        assert_eq!(next.hook_stdout, json!({}));
     }
 
     #[test]
@@ -3864,5 +4548,267 @@ mod tests {
             crate::checkpoint_episode::EpisodeState::CapsuleCommitted
         );
         std::env::remove_var("AI_HANDOFF_HOME");
+    }
+
+    struct RateLimitTestEnv([(&'static str, Option<std::ffi::OsString>); 3]);
+
+    impl RateLimitTestEnv {
+        fn isolate(home: &Path) -> Self {
+            Self(
+                [
+                    ("AI_HANDOFF_HOME", home.to_path_buf()),
+                    ("CODEX_HOME", home.join("codex")),
+                    ("CLAUDE_CONFIG_DIR", home.join("claude")),
+                ]
+                .map(|(key, path)| {
+                    let old = std::env::var_os(key);
+                    std::env::set_var(key, path);
+                    (key, old)
+                }),
+            )
+        }
+    }
+
+    impl Drop for RateLimitTestEnv {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    fn timed_rate_limit(agent: &str, usage: u8, captured_at: i64, reset_at: i64) -> Value {
+        let rate_limits = if agent == "codex" {
+            json!({"limit_id":"codex", "primary":{
+                "used_percent":usage, "window_minutes":300, "resets_at_ms":reset_at
+            }})
+        } else {
+            json!({"five_hour":{"used_percentage":usage, "resets_at_ms":reset_at}})
+        };
+        json!({"timestamp":captured_at, "rate_limits":rate_limits})
+    }
+
+    #[test]
+    fn a_confirmed_early_reset_rearms_the_question_and_ignores_the_old_window() {
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = RateLimitTestEnv::isolate(home.path());
+        let original = tempfile::tempdir().unwrap();
+        let moved = tempfile::tempdir().unwrap();
+        let now = Utc::now().timestamp_millis() / 1_000 * 1_000;
+        let minute = 60_000;
+        let old_reset = now + 60 * minute;
+        let new_reset = now + 298 * minute;
+
+        for (agent, threshold) in [("codex", 65), ("claude-code", 80)] {
+            std::fs::write(
+                home.path().join("config.toml"),
+                format!("[triggers.five_hour]\nmode = \"ask\"\nthreshold_percent = {threshold}\n"),
+            )
+            .unwrap();
+            let router = Router::new();
+            let stop = |router: &Router, turn, cwd: &Path, usage, captured_at, reset_at| {
+                router.handle(&request(
+                    turn,
+                    "stop",
+                    agent,
+                    cwd,
+                    timed_rate_limit(agent, usage, captured_at, reset_at),
+                ))
+            };
+            let first = stop(
+                &router,
+                "first",
+                original.path(),
+                90,
+                now - 55 * minute,
+                old_reset,
+            );
+            assert_eq!(first.diagnostics["trigger_fired"], true, "{agent}");
+            let first_id = first.diagnostics["checkpoint_episode_id"].as_str().unwrap();
+            let no = if agent == "codex" {
+                json!({
+                    "tool_name":"request_user_input",
+                    "tool_response":{"answers":{(first_id.replace('-', "_")):{"answers":["No"]}}}
+                })
+            } else {
+                let question = trigger_prompt_copy(config::Language::En).question;
+                json!({
+                    "tool_name":"AskUserQuestion",
+                    "tool_response":{"answers":{(question):"No"}}
+                })
+            };
+            let answered = router.handle(&request("no", "post-tool-use", agent, moved.path(), no));
+            assert_eq!(answered.diagnostics["checkpoint_episode_id"], first_id);
+            assert_eq!(
+                answered.diagnostics["checkpoint_episode_state"],
+                "resume_issued"
+            );
+
+            let captured_at = now - 2 * minute;
+            let source_path = if agent == "codex" {
+                let sessions = home.path().join("codex").join("sessions");
+                std::fs::create_dir_all(&sessions).unwrap();
+                let header = json!({"type":"session_meta", "payload":{"id":"s1"}});
+                let row = json!({
+                    "type":"event_msg", "timestamp":captured_at, "payload":{
+                        "type":"token_count",
+                        "rate_limits":timed_rate_limit(agent, 4, captured_at, new_reset)["rate_limits"]
+                    }
+                });
+                let path = sessions.join("rollout-new-window-s1.jsonl");
+                std::fs::write(&path, format!("{header}\n{row}\n")).unwrap();
+                path
+            } else {
+                assert!(ai_handoff_core::sensor::record_claude_rate_limit(
+                    &json!({
+                        "session_id":"s1", "rate_limits":{"five_hour":{
+                            "used_percentage":4, "resets_at":new_reset as f64 / 1000.0
+                        }}
+                    }),
+                    captured_at,
+                ));
+                std::fs::read_dir(ai_handoff_core::paths::rate_limits_dir())
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path()
+            };
+            let provider_key = if agent == "codex" { "codex" } else { "claude" };
+            router.provider_usage.lock().unwrap().insert(
+                provider_key,
+                ProviderUsageEntry {
+                    usage: Some(TriggerUsage {
+                        used_percent: 92.0,
+                        resets_at_ms: Some(old_reset),
+                    }),
+                    fetched_at_ms: now,
+                },
+            );
+            let new_low =
+                router.handle(&request("new-low", "stop", agent, moved.path(), json!({})));
+            assert_eq!(new_low.hook_stdout, json!({}), "{agent}");
+            assert_eq!(new_low.diagnostics["trigger_fired"], false, "{agent}");
+            assert_eq!(new_low.diagnostics["used_percent"], 4.0, "{agent}");
+            assert_eq!(
+                new_low.diagnostics["early_rollover_detected"], true,
+                "{agent}"
+            );
+
+            // Make the old-window replay the only incoming measurement after restart.
+            std::fs::remove_file(source_path).unwrap();
+            let restarted = Router::new();
+            let stale = stop(
+                &restarted,
+                "old-high",
+                moved.path(),
+                92,
+                now - 54 * minute,
+                old_reset,
+            );
+            assert_eq!(stale.hook_stdout, json!({}), "{agent} old-window sample");
+            assert_eq!(stale.diagnostics["trigger_reason"], "unknown", "{agent}");
+            let new_high = stop(
+                &restarted,
+                "new-high",
+                moved.path(),
+                threshold,
+                now - minute,
+                new_reset,
+            );
+            assert_eq!(
+                new_high.diagnostics["trigger_fired"], true,
+                "{agent} new window"
+            );
+            assert_ne!(new_high.diagnostics["checkpoint_episode_id"], first_id);
+            assert_eq!(new_high.diagnostics["trigger_expires_at_ms"], new_reset);
+
+            let repeated = stop(
+                &Router::new(),
+                "repeated",
+                original.path(),
+                90,
+                now,
+                new_reset,
+            );
+            assert_eq!(repeated.diagnostics["trigger_suppressed"], true, "{agent}");
+            assert_eq!(
+                repeated.diagnostics["checkpoint_episode_id"],
+                new_high.diagnostics["checkpoint_episode_id"]
+            );
+
+            let new_id = new_high.diagnostics["checkpoint_episode_id"]
+                .as_str()
+                .unwrap();
+            let selector = if agent == "codex" { "current" } else { new_id };
+            let mut save = request(
+                "save-new-window",
+                "checkpoint",
+                agent,
+                original.path(),
+                json!({"goal":agent, "_ai_handoff_episode_id":selector}),
+            );
+            save.kind = "checkpoint".into();
+            let saved = restarted.handle(&save);
+            assert_eq!(saved.hook_stdout["saved"], true, "{agent}");
+            assert_eq!(saved.diagnostics["checkpoint_episode_id"], new_id);
+            assert!(list_pending(&fingerprint(moved.path()))
+                .iter()
+                .any(|capsule| {
+                    capsule.summary.goal == agent
+                        && capsule.capsule_id == saved.hook_stdout["capsule_id"]
+                }));
+            assert!(list_pending(&fingerprint(original.path())).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_partial_or_unrelated_reset_signal_does_not_rearm_a_codex_question() {
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = RateLimitTestEnv::isolate(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let now = Utc::now().timestamp_millis();
+        let minute = 60_000;
+        let old_reset = now + 60 * minute;
+        let new_reset = now + 298 * minute;
+
+        for (session, usage, reset, bucket) in [
+            ("only-the-date-changed", 90, new_reset, "codex"),
+            ("only-the-usage-dropped", 4, old_reset, "codex"),
+            ("another-rate-limit-bucket", 4, new_reset, "alternate"),
+        ] {
+            let stop = |router: &Router, turn, raw| {
+                let mut req = request(turn, "stop", "codex", cwd.path(), raw);
+                req.session_id = Some(session.to_owned());
+                router.handle(&req)
+            };
+            let router = Router::new();
+            let old = stop(
+                &router,
+                "old",
+                timed_rate_limit("codex", 90, now - 55 * minute, old_reset),
+            );
+            assert_eq!(old.diagnostics["trigger_fired"], true, "{session}");
+            let mut candidate = timed_rate_limit("codex", usage, now - 2 * minute, reset);
+            candidate["rate_limits"]["limit_id"] = json!(bucket);
+            let partial = stop(&router, "partial", candidate);
+            assert_eq!(partial.hook_stdout, json!({}), "{session}");
+
+            let high = stop(
+                &Router::new(),
+                "high",
+                timed_rate_limit("codex", 91, now - minute, new_reset),
+            );
+            assert_eq!(high.diagnostics["trigger_suppressed"], true, "{session}");
+            assert_eq!(
+                high.diagnostics["checkpoint_episode_id"],
+                old.diagnostics["checkpoint_episode_id"]
+            );
+        }
     }
 }

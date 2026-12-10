@@ -167,14 +167,9 @@ fn run_io_with_format(
         })
         .map(|value| normalize_agent(&value))
         .unwrap_or_else(|| "codex".to_string());
-    let session_id = if agent == "codex" && options.episode.as_deref() == Some("current") {
-        std::env::var("CODEX_THREAD_ID")
-            .ok()
-            .map(|id| id.trim().to_owned())
-            .filter(|id| !id.is_empty())
-    } else {
-        None
-    };
+    let session_id = checkpoint_session_id(&agent, options.episode.as_deref(), |name| {
+        std::env::var(name).ok()
+    });
 
     let mut raw_hook_input = input_json;
     attach_episode_id(&mut raw_hook_input, options.episode.as_deref());
@@ -350,6 +345,22 @@ fn attach_episode_id(input: &mut Value, episode_id: Option<&str>) {
     }
 }
 
+fn checkpoint_session_id(
+    agent: &str,
+    episode: Option<&str>,
+    read_env: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    let episode = episode.map(str::trim).filter(|id| !id.is_empty())?;
+    let variable = match agent {
+        "codex" => "CODEX_THREAD_ID",
+        "claude-code" if episode != "current" => "CLAUDE_CODE_SESSION_ID",
+        _ => return None,
+    };
+    read_env(variable)
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +445,58 @@ mod tests {
         attach_episode_id(&mut input, Some("episode-123"));
 
         assert_eq!(input["_ai_handoff_episode_id"], "episode-123");
+    }
+
+    #[test]
+    fn codex_episode_checkpoints_carry_the_thread_id() {
+        for selector in ["current", "episode-123"] {
+            let session = checkpoint_session_id("codex", Some(selector), |name| {
+                assert_eq!(name, "CODEX_THREAD_ID");
+                Some("  codex-thread  ".into())
+            });
+            assert_eq!(session.as_deref(), Some("codex-thread"), "{selector}");
+        }
+    }
+
+    #[test]
+    fn claude_explicit_episode_checkpoints_carry_the_shell_session_id() {
+        let session = checkpoint_session_id("claude-code", Some(" episode-123 "), |name| {
+            assert_eq!(name, "CLAUDE_CODE_SESSION_ID");
+            Some("  claude-session  ".into())
+        });
+
+        assert_eq!(session.as_deref(), Some("claude-session"));
+    }
+
+    #[test]
+    fn checkpoint_without_a_supported_selector_does_not_read_the_session_env() {
+        for (agent, selector) in [
+            ("codex", None),
+            ("codex", Some("  ")),
+            ("claude-code", None),
+            ("claude-code", Some("  ")),
+            ("claude-code", Some(" current ")),
+            ("gemini", Some("episode-123")),
+        ] {
+            assert_eq!(
+                checkpoint_session_id(agent, selector, |_| panic!("unexpected session lookup")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoint_session_ignores_missing_and_blank_environment_values() {
+        for (agent, selector, thread_id) in [
+            ("codex", "episode-123", None),
+            ("codex", "current", Some("  ")),
+            ("claude-code", "episode-123", None),
+            ("claude-code", "episode-123", Some("  ")),
+        ] {
+            assert_eq!(
+                checkpoint_session_id(agent, Some(selector), |_| thread_id.map(str::to_owned)),
+                None
+            );
+        }
     }
 }
