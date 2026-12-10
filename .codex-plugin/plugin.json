@@ -1,7 +1,7 @@
 {
   "id": "ai-handoff",
   "name": "ai-handoff",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "Automatic, integrity-checked handoff and verified memory recall between Claude Code and Codex.",
   "skills": "skills",
   "author": {
