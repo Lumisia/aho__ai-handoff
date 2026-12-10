@@ -230,9 +230,9 @@ ai-handoff doctor --json
 
 Five-hour trigger modes are `off`, `ask`, and `auto`; default is enabled at 80% in `ask` mode. `ask` requests a choice, `auto` requests a checkpoint without asking, and `off` disables the trigger. Both saving paths resume the interrupted task afterward. A threshold request still relies on the agent writing and saving a useful draft; it is not a conversation backup or automatic agent switch.
 
-In an interactive CLI or local desktop session with hooks enabled, `ask` offers **Yes / No / Other** once per session and five-hour window. Other accepts your own instruction. If the client has no question picker, the agent asks in chat. After any answer or dismissal, the next prompt becomes eligible only when the provider’s reset has passed and usage again meets the threshold. When the reset time is unknown, AI Handoff uses five hours from the first question.
+In an interactive CLI or local desktop session with hooks enabled, `ask` offers **Yes / No / Other** once per session and five-hour window. Other accepts your own instruction. If the client has no question picker, the agent asks in chat. The next prompt becomes eligible when usage in a new window again reaches the configured threshold. AI Handoff can detect an early reset when a fresh reading from the same session's five-hour allowance shows both a substantial usage drop and a changed reset time. When the reset time is unknown, AI Handoff uses five hours from the first question.
 
-When Codex receives the save instructions at session start or prompt submission, the threshold feedback displays only the question and choices. Sessions that run only the `Stop` hook also receive the save instructions in that feedback.
+Codex Desktop shows only the question and choices in the threshold feedback. Codex receives the instructions for acting on your choice even when `Stop` is the first hook to run in the session.
 
 Other CLI settings cover `daemon.idle_timeout_seconds`, `autostart.enabled`, `statusline.show`, UI `language`, capsule format and item limits, burn-rate settings, and terminal `theme.*` colors. Use `config list` for the exact supported keys. GUI-specific settings are edited in desktop Settings. Use `autostart on/off` to apply an actual logon entry; changing the boolean alone is not the same operation.
 
