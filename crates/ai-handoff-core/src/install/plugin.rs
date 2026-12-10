@@ -537,7 +537,7 @@ mod tests {
         // Stop command is the managed command string with the abs exe.
         assert_eq!(
             hooks["hooks"]["Stop"][0]["hooks"][0]["command"],
-            format!("\"{exe}\" hook stop --agent codex")
+            super::super::codex_hooks::managed_command(exe, "stop")
         );
         assert_eq!(hooks["hooks"]["Stop"][0]["hooks"][0]["timeout"], 10);
 
@@ -567,10 +567,14 @@ mod tests {
 
         generate_bundle(AgentKind::Codex, exe, root).unwrap();
         let hooks: Value = serde_json::from_str(&read(root, "hooks/hooks.json")).unwrap();
-        // The whole exe path (spaces and all) is wrapped in one pair of quotes.
+        let expected = if cfg!(windows) {
+            format!("& '{exe}' hook session-start --agent codex")
+        } else {
+            format!("\"{exe}\" hook session-start --agent codex")
+        };
         assert_eq!(
             hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"],
-            format!("\"{exe}\" hook session-start --agent codex")
+            expected
         );
     }
 
@@ -587,7 +591,7 @@ mod tests {
         let hooks: Value = serde_json::from_str(&read(root, "hooks/hooks.json")).unwrap();
         assert_eq!(
             hooks["hooks"]["Stop"][0]["hooks"][0]["command"],
-            format!("\"{exe}\" hook stop --agent codex")
+            super::super::codex_hooks::managed_command(exe, "stop")
         );
         // No leftover temp files.
         assert!(!root.join("hooks/hooks.json.ai-handoff.tmp").exists());
