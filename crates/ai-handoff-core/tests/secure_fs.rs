@@ -127,6 +127,42 @@ fn inherited_subdir_creates_and_writes_shared_files_atomically() {
 
 #[cfg(windows)]
 #[test]
+fn windows_startup_does_not_rewrite_an_already_secured_ipc_tree() {
+    use ai_handoff_core::secure_fs::{ensure_inherited_subdir, ensure_private_dir};
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::{INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
+        Storage::FileSystem::{
+            FindCloseChangeNotification, FindFirstChangeNotificationW, FILE_NOTIFY_CHANGE_SECURITY,
+        },
+        System::Threading::WaitForSingleObject,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ipc = tmp.path().join("ipc");
+    let requests = ipc.join("requests");
+    let prepare = || {
+        ensure_private_dir(&ipc).unwrap();
+        ensure_inherited_subdir(&requests).unwrap();
+    };
+    prepare();
+    std::fs::write(requests.join("existing.json"), b"{}").unwrap();
+
+    // Watch real ACL changes rather than depending on machine speed or tree size.
+    let root: Vec<_> = tmp.path().as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: root is NUL-terminated. Only the notification APIs use this handle.
+    let watch =
+        unsafe { FindFirstChangeNotificationW(root.as_ptr(), 1, FILE_NOTIFY_CHANGE_SECURITY) };
+    assert_ne!(watch, INVALID_HANDLE_VALUE);
+    prepare();
+    // SAFETY: the watch remains live until the matching close below.
+    let result = unsafe { WaitForSingleObject(watch, 0) };
+    unsafe { FindCloseChangeNotification(watch) };
+    assert_eq!(result, WAIT_TIMEOUT, "startup rewrote an existing IPC ACL");
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_inherited_subdir_repairs_a_previously_hardened_dir() {
     // Simulate the old bug: the requests dir was hardened with
     // /inheritance:r, which stripped the sandbox ACE inherited from the IPC
