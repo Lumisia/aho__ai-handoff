@@ -66,6 +66,14 @@ fn cleanup_response(request_id: &str) {
 
 fn write_request(req: &Request) -> std::io::Result<()> {
     let dir = requests_dir();
+    // A first ping can precede installation and daemon startup. Some Windows
+    // profiles give new directories no inheritable grants, so create a missing
+    // IPC root with its own inheritable ACL before creating requests. Never
+    // reconfigure an existing root (including one we cannot inspect).
+    #[cfg(windows)]
+    if let Some(root) = dir.parent().filter(|p| matches!(p.try_exists(), Ok(false))) {
+        ai_handoff_core::secure_fs::ensure_private_dir(root)?;
+    }
     // Shared (inheriting) write, and no per-call dir hardening. The old
     // `write_private_atomic` re-hardened the requests dir on EVERY call,
     // which both spawned icacls.exe per hook (latency) and re-broke the
@@ -105,6 +113,29 @@ mod tests {
                 platform: "windows".into(),
             },
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_request_creates_a_private_ipc_root_with_inheritable_grants() {
+        use ai_handoff_core::paths::ipc_dir;
+        use ai_handoff_core::secure_fs::{
+            ensure_private_dir, inherited_subdir_status, private_dir_status, PermissionStatus,
+        };
+
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        ensure_private_dir(home.path()).unwrap();
+        std::env::set_var("AI_HANDOFF_HOME", home.path());
+        write_request(&sample_request("first")).unwrap();
+        let root = private_dir_status(&ipc_dir());
+        let requests = inherited_subdir_status(&requests_dir());
+        let has_responses = responses_dir().exists();
+        std::env::remove_var("AI_HANDOFF_HOME");
+
+        assert_eq!(root.status, PermissionStatus::Ok, "{root:?}");
+        assert_eq!(requests.status, PermissionStatus::Ok, "{requests:?}");
+        assert!(!has_responses, "only the server prepares responses");
     }
 
     #[test]
