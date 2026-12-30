@@ -7,22 +7,11 @@ pub mod trigger_mark;
 use std::time::Duration;
 
 pub fn ensure_runtime_dirs() -> std::io::Result<()> {
-    ai_handoff_core::secure_fs::ensure_private_dir(&ai_handoff_core::paths::home())?;
-    ai_handoff_core::secure_fs::ensure_private_dir(&ai_handoff_core::paths::ipc_dir())?;
-    // The IPC subdirs must INHERIT the (private) IPC root ACL instead of
-    // being hardened: on Windows the Codex sandbox's ACE lives on the root,
-    // and `/inheritance:r` on the subdirs locked sandboxed hooks out of IPC
-    // (every hook degraded to daemon_unavailable). These calls also repair
-    // installs broken by older versions.
-    ai_handoff_core::secure_fs::ensure_inherited_subdir(&ai_handoff_core::paths::requests_dir())?;
-    ai_handoff_core::secure_fs::ensure_inherited_subdir(&ai_handoff_core::paths::responses_dir())?;
-    ai_handoff_core::secure_fs::ensure_inherited_subdir(&ai_handoff_core::paths::dead_letter_dir())?;
-    ai_handoff_core::secure_fs::ensure_private_dir(&ai_handoff_core::paths::store_dir())?;
-    ai_handoff_core::secure_fs::ensure_private_dir(&ai_handoff_core::paths::logs_dir())?;
-    ai_handoff_core::secure_fs::touch_private_file(
-        &ai_handoff_core::paths::logs_dir().join("daemon.log"),
-    )?;
-    Ok(())
+    use ai_handoff_core::{paths, secure_fs};
+    ai_handoff_ipc::server::ensure_ipc_dirs()?;
+    secure_fs::ensure_private_dir(&paths::store_dir())?;
+    // touch_private_file also prepares the parent directory.
+    secure_fs::touch_private_file(&paths::logs_dir().join("daemon.log"))
 }
 
 pub fn run(stay_alive: bool) -> i32 {
@@ -52,10 +41,10 @@ pub fn run(stay_alive: bool) -> i32 {
     log_daemon("daemon started");
     let router = router::Router::new();
     if stay_alive {
-        ai_handoff_ipc::server::serve_forever(&router, Duration::from_millis(25));
+        ai_handoff_ipc::server::serve_forever_prepared(&router, Duration::from_millis(25));
     }
     let cfg = ai_handoff_core::config::load();
-    ai_handoff_ipc::server::serve_until_idle(
+    ai_handoff_ipc::server::serve_until_idle_prepared(
         &router,
         Duration::from_millis(25),
         Duration::from_secs(cfg.daemon.idle_timeout_seconds()),

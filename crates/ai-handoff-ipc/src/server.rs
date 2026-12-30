@@ -11,10 +11,8 @@ pub fn serve_once(handler: &dyn Handler) -> usize {
     let Ok(entries) = std::fs::read_dir(requests_dir()) else {
         // Request dir missing (first run, or wiped mid-run): (re)create the IPC
         // dirs once and report no work. The next poll serves normally. Keeping
-        // the ensure/harden calls OUT of the success path matters: on Windows
-        // each hardening spawns icacls.exe, and doing that per poll turned the
-        // idle daemon into a constant process-spawn loop.
-        ensure_ipc_dirs();
+        // the permission checks out of the success path keeps idle polls cheap.
+        let _ = ensure_ipc_dirs();
         return 0;
     };
 
@@ -62,7 +60,13 @@ pub fn serve_once(handler: &dyn Handler) -> usize {
 const MAX_IDLE_POLL: Duration = Duration::from_millis(400);
 
 pub fn serve_forever(handler: &dyn Handler, poll: Duration) -> ! {
-    ensure_ipc_dirs();
+    let _ = ensure_ipc_dirs();
+    serve_forever_prepared(handler, poll)
+}
+
+/// For a daemon that has already called [`ensure_ipc_dirs`] before taking
+/// the singleton lock. Begin polling without a second ACL repair pass.
+pub fn serve_forever_prepared(handler: &dyn Handler, poll: Duration) -> ! {
     let max_poll = MAX_IDLE_POLL.max(poll);
     let mut current = poll;
     loop {
@@ -79,7 +83,16 @@ pub fn serve_forever(handler: &dyn Handler, poll: Duration) -> ! {
 }
 
 pub fn serve_until_idle(handler: &dyn Handler, poll: Duration, idle_timeout: Duration) -> usize {
-    ensure_ipc_dirs();
+    let _ = ensure_ipc_dirs();
+    serve_until_idle_prepared(handler, poll, idle_timeout)
+}
+
+/// Like [`serve_until_idle`] after [`ensure_ipc_dirs`] has already run.
+pub fn serve_until_idle_prepared(
+    handler: &dyn Handler,
+    poll: Duration,
+    idle_timeout: Duration,
+) -> usize {
     let max_poll = MAX_IDLE_POLL.max(poll);
     let mut current = poll;
     let mut idle_since = Instant::now();
@@ -110,12 +123,13 @@ pub fn serve_until_idle(handler: &dyn Handler, poll: Duration, idle_timeout: Dur
 /// could not write requests or read responses, and every hook degraded to
 /// `daemon_unavailable` even with the daemon running. ensure_inherited_subdir
 /// also repairs dirs broken by older versions.
-fn ensure_ipc_dirs() {
-    let _ = ai_handoff_core::secure_fs::ensure_private_dir(&ai_handoff_core::paths::home());
-    let _ = ai_handoff_core::secure_fs::ensure_private_dir(&ai_handoff_core::paths::ipc_dir());
-    let _ = ai_handoff_core::secure_fs::ensure_inherited_subdir(&requests_dir());
-    let _ = ai_handoff_core::secure_fs::ensure_inherited_subdir(&responses_dir());
-    let _ = ai_handoff_core::secure_fs::ensure_inherited_subdir(&dead_letter_dir());
+pub fn ensure_ipc_dirs() -> std::io::Result<()> {
+    use ai_handoff_core::{paths, secure_fs};
+    secure_fs::ensure_private_dir(&paths::home())?;
+    secure_fs::ensure_private_dir(&paths::ipc_dir())?;
+    secure_fs::ensure_inherited_subdir(&requests_dir())?;
+    secure_fs::ensure_inherited_subdir(&responses_dir())?;
+    secure_fs::ensure_inherited_subdir(&dead_letter_dir())
 }
 
 /// A request id must be a plain token (UUIDs and the test ids qualify): it is
