@@ -44,6 +44,34 @@ fn doctor_json_reports_daemon_unreachable_and_exits_zero() {
 }
 
 #[test]
+fn doctor_can_reach_a_daemon_between_idle_polls() {
+    let _guard = lock();
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("AI_HANDOFF_HOME", home.path());
+    ai_handoff_daemon::ensure_runtime_dirs().unwrap();
+    let requests = ai_handoff_core::paths::requests_dir();
+    let worker = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_dir(&requests).unwrap().next().is_none() {
+            assert!(Instant::now() < deadline, "doctor did not send a ping");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The real server backs off to 400 ms between polls.
+        std::thread::sleep(Duration::from_millis(350));
+        serve_once(&Router::new())
+    });
+    let mut out = Vec::new();
+    let code = doctor::run_io(true, &mut out);
+    let count = worker.join().unwrap();
+    std::env::remove_var("AI_HANDOFF_HOME");
+    let report: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(report["daemon"], "reachable");
+    assert_eq!(report["daemon_store_writable"], true);
+    assert_eq!(count, 1);
+}
+
+#[test]
 fn doctor_reports_ipc_subdir_health_missing_then_ok() {
     let _guard = lock();
     let home = tempfile::tempdir().unwrap();

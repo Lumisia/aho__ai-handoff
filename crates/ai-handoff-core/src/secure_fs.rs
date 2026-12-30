@@ -1,5 +1,8 @@
 use std::path::Path;
 
+#[cfg(windows)]
+mod windows_acl;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionStatus {
     Ok,
@@ -33,7 +36,7 @@ pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
 pub fn ensure_inherited_subdir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(windows)]
-    {
+    if !windows_acl::matches(path, windows_acl::Policy::InheritedDir) {
         // Best effort, mirroring harden_dir: inside an agent sandbox the
         // restricted token may lack WRITE_DAC even on dirs it just created,
         // and a hard error here would fail the hook that only needed the dir
@@ -404,6 +407,14 @@ fn write_file_with_private_mode(path: &Path, bytes: &[u8]) -> std::io::Result<()
 
 #[cfg(windows)]
 fn apply_windows_acl(path: &Path, is_dir: bool) -> std::io::Result<()> {
+    let policy = if is_dir {
+        windows_acl::Policy::PrivateDir
+    } else {
+        windows_acl::Policy::PrivateFile
+    };
+    if windows_acl::matches(path, policy) {
+        return Ok(());
+    }
     let user_sid = current_user_sid()?;
     let suffix = if is_dir { ":(OI)(CI)F" } else { ":F" };
     let grants = [
