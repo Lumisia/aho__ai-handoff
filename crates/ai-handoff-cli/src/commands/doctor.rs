@@ -1,11 +1,7 @@
-use ai_handoff_ipc::{
-    client::{send, ClientConfig},
-    protocol::{ClientInfo, Request, Status, VERSION},
-};
+use crate::daemon_supply::{diagnostic_ping, response_is_healthy};
+use ai_handoff_ipc::protocol::Status;
 use anyhow::Context;
-use chrono::{SecondsFormat, Utc};
 use serde_json::json;
-use std::time::Duration;
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -27,33 +23,7 @@ pub fn run_io_fix(json_output: bool, fix: bool, out: &mut dyn Write) -> i32 {
     // --fix runs the repairs FIRST so the printed report shows the state the
     // user actually ends up with.
     let fixes = if fix { apply_fixes() } else { Vec::new() };
-    let req = Request {
-        version: VERSION,
-        request_id: uuid::Uuid::new_v4().to_string(),
-        kind: "ping".to_string(),
-        agent: "codex".to_string(),
-        event: "ping".to_string(),
-        received_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-        cwd: std::env::current_dir()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        session_id: None,
-        turn_id: None,
-        raw_hook_input: json!({}),
-        client: ClientInfo {
-            binary_version: env!("CARGO_PKG_VERSION").to_string(),
-            pid: std::process::id(),
-            platform: std::env::consts::OS.to_string(),
-        },
-    };
-    let resp = send(
-        &req,
-        &ClientConfig {
-            request_timeout: Duration::from_millis(120),
-            poll_interval: Duration::from_millis(5),
-            ..Default::default()
-        },
-    );
+    let resp = diagnostic_ping();
     let daemon = if resp.status == Status::Ok {
         "reachable"
     } else {
@@ -238,7 +208,7 @@ fn apply_fixes() -> Vec<String> {
     // 1. Runtime tree: recreate/re-harden home, IPC (root private, subdirs
     //    inheriting), store, and logs — the same repairs daemon startup and
     //    `install --yes` perform.
-    match repair_runtime_dirs() {
+    match ai_handoff_daemon::ensure_runtime_dirs() {
         Ok(()) => fixes.push(
             "repaired runtime directories (home, ipc requests/responses/dead-letter, store, logs)"
                 .to_string(),
@@ -251,7 +221,7 @@ fn apply_fixes() -> Vec<String> {
     }
 
     // 2. Daemon: spawn one when unreachable and wait until it answers.
-    if crate::daemon_supply::ping_daemon(Duration::from_millis(150)) {
+    if response_is_healthy(&diagnostic_ping()) {
         return fixes;
     }
     match crate::daemon_supply::ensure_daemon() {
@@ -309,19 +279,6 @@ fn repair_host_launcher() -> Option<String> {
 #[cfg(not(windows))]
 fn repair_host_launcher() -> Option<String> {
     None
-}
-
-/// Mirror of the daemon's `ensure_runtime_dirs`, callable without a daemon.
-fn repair_runtime_dirs() -> std::io::Result<()> {
-    use ai_handoff_core::{paths, secure_fs};
-    secure_fs::ensure_private_dir(&paths::home())?;
-    secure_fs::ensure_private_dir(&paths::ipc_dir())?;
-    secure_fs::ensure_inherited_subdir(&paths::requests_dir())?;
-    secure_fs::ensure_inherited_subdir(&paths::responses_dir())?;
-    secure_fs::ensure_inherited_subdir(&paths::dead_letter_dir())?;
-    secure_fs::ensure_private_dir(&paths::store_dir())?;
-    secure_fs::ensure_private_dir(&paths::logs_dir())?;
-    secure_fs::touch_private_file(&paths::logs_dir().join("daemon.log"))
 }
 
 /// Actionable follow-ups the user must do themselves (UX: a first-run doctor

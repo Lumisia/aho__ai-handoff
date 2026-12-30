@@ -91,6 +91,12 @@ pub fn send_with_supply(req: &Request, autostart_daemon: bool) -> Response {
     )
 }
 
+/// A one-shot diagnostic must outlast the server's 400 ms idle poll.
+/// Startup uses shorter repeated probes within its own deadline.
+pub(crate) fn diagnostic_ping() -> Response {
+    ping_response(Duration::from_millis(750))
+}
+
 pub(crate) fn ping_daemon(timeout: Duration) -> bool {
     response_is_healthy(&ping_response(timeout))
 }
