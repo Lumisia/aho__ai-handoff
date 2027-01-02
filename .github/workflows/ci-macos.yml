@@ -1,0 +1,30 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+# Keep one ARM64 runner for all macOS checks. Other platforms have their
+# own workflow so a capacity delay does not hold their results open.
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 20
+      - name: Validate package on Node 20
+        run: npm run validate:package
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Validate package on Node 22
+        run: npm run validate:package
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fmt --all -- --check
+      - run: cargo test --workspace
+      - run: cargo build --release -p ai-handoff-cli --bins
