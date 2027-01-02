@@ -43,6 +43,12 @@ pub fn send(req: &Request, cfg: &ClientConfig) -> Response {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 std::thread::sleep(cfg.poll_interval);
             }
+            // A published response can briefly have a sharing or byte-range
+            // lock. Keep the original deadline and do not retry ACL failures.
+            #[cfg(windows)]
+            Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
+                std::thread::sleep(cfg.poll_interval);
+            }
             Err(_) => {
                 cleanup_request(&req.request_id);
                 cleanup_response(&req.request_id);
@@ -182,6 +188,48 @@ mod tests {
         assert!(!requests_dir().join("req-online.json").exists());
         assert!(!responses_dir().join("req-online.json").exists());
         std::env::remove_var("AI_HANDOFF_HOME");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn send_outlasts_a_brief_windows_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("AI_HANDOFF_HOME", home.path());
+        std::fs::create_dir_all(requests_dir()).unwrap();
+        std::fs::create_dir_all(responses_dir()).unwrap();
+        let req = sample_request("locked");
+        let request = requests_dir().join("locked.json");
+        let response = responses_dir().join("locked.json");
+        let writer = std::thread::spawn(move || {
+            let start = Instant::now();
+            while !request.exists() {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .open(response)
+                .unwrap();
+            let reply = Response {
+                version: VERSION,
+                request_id: "locked".into(),
+                status: Status::Ok,
+                hook_stdout: json!({}),
+                warnings: vec![],
+                diagnostics: json!({}),
+            };
+            serde_json::to_writer(&file, &reply).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            drop(file);
+        });
+        let result = send(&req, &ClientConfig::default());
+        writer.join().unwrap();
+        std::env::remove_var("AI_HANDOFF_HOME");
+        assert_eq!(result.status, Status::Ok);
     }
 
     #[test]
