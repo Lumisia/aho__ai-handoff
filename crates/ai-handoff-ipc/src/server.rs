@@ -1,57 +1,63 @@
 use crate::protocol::{Request, Response};
 use ai_handoff_core::paths::{dead_letter_dir, requests_dir, responses_dir};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub trait Handler {
     fn handle(&self, req: &Request) -> Response;
 }
 
+mod pool;
+
 pub fn serve_once(handler: &dyn Handler) -> usize {
-    let Ok(entries) = std::fs::read_dir(requests_dir()) else {
-        // Request dir missing (first run, or wiped mid-run): (re)create the IPC
-        // dirs once and report no work. The next poll serves normally. Keeping
-        // the permission checks out of the success path keeps idle polls cheap.
-        let _ = ensure_ipc_dirs();
-        return 0;
-    };
-
     let mut processed = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !is_request_file(&path) {
-            continue;
-        }
-
-        let Ok(bytes) = std::fs::read(&path) else {
+    for path in request_paths() {
+        let Some((req, _)) = read_request(&path) else {
             continue;
         };
-        let req = match serde_json::from_slice::<Request>(&bytes) {
-            Ok(req) => req,
-            Err(_) => {
-                move_to_dead_letter(&path);
-                continue;
-            }
-        };
-        // The response path is `responses/<request_id>.json`, and the id comes
-        // straight from the request body. Reject anything that could escape
-        // the responses dir (e.g. `../../…`) BEFORE handling: on Windows the
-        // request dir is deliberately writable by sandboxed agent hooks, so an
-        // unvalidated id would let a sandboxed process use the unsandboxed
-        // daemon to write files at arbitrary paths.
-        if !valid_request_id(&req.request_id) {
-            move_to_dead_letter(&path);
-            continue;
-        }
-
-        let response = handler.handle(&req);
-        if write_response(&response).is_ok() {
-            let _ = std::fs::remove_file(&path);
+        if publish(&path, &handler.handle(&req)) {
             processed += 1;
         }
     }
-
     processed
+}
+
+fn request_paths() -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(requests_dir()) else {
+        let _ = ensure_ipc_dirs();
+        return Vec::new();
+    };
+    // read_dir order is unspecified. Older submissions go first, with a
+    // deterministic tie-break for filesystems with coarse timestamps.
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            is_request_file(&path).then(|| (entry.metadata().and_then(|m| m.modified()).ok(), path))
+        })
+        .collect();
+    paths.sort_unstable();
+    paths.into_iter().map(|(_, path)| path).collect()
+}
+
+fn read_request(path: &Path) -> Option<(Request, Vec<u8>)> {
+    let bytes = std::fs::read(path).ok()?;
+    // The id is used as a response filename by the unsandboxed daemon.
+    match serde_json::from_slice::<Request>(&bytes) {
+        Ok(req) if valid_request_id(&req.request_id) => Some((req, bytes)),
+        _ => {
+            move_to_dead_letter(path);
+            None
+        }
+    }
+}
+
+fn publish(path: &Path, response: &Response) -> bool {
+    if write_response(response).is_err() {
+        return false;
+    }
+    let _ = std::fs::remove_file(path);
+    true
 }
 
 /// The idle-poll ceiling for [`serve_forever`]'s adaptive backoff. Clients wait
@@ -59,58 +65,33 @@ pub fn serve_once(handler: &dyn Handler) -> usize {
 /// stays well inside that budget while keeping the idle daemon near-silent.
 const MAX_IDLE_POLL: Duration = Duration::from_millis(400);
 
-pub fn serve_forever(handler: &dyn Handler, poll: Duration) -> ! {
+pub fn serve_forever(handler: &(dyn Handler + Sync), poll: Duration) -> ! {
     let _ = ensure_ipc_dirs();
     serve_forever_prepared(handler, poll)
 }
 
-/// For a daemon that has already called [`ensure_ipc_dirs`] before taking
-/// the singleton lock. Begin polling without a second ACL repair pass.
-pub fn serve_forever_prepared(handler: &dyn Handler, poll: Duration) -> ! {
-    let max_poll = MAX_IDLE_POLL.max(poll);
-    let mut current = poll;
-    loop {
-        if serve_once(handler) > 0 {
-            // Active burst: snap back to the fast poll for low hook latency.
-            current = poll;
-        } else {
-            // Idle: back off exponentially so a quiet daemon costs almost
-            // nothing (no dir scans 40×/sec in the background).
-            current = (current * 2).min(max_poll);
-        }
-        std::thread::sleep(current);
-    }
+/// The daemon already prepared the directories before taking its singleton lock.
+pub fn serve_forever_prepared(handler: &(dyn Handler + Sync), poll: Duration) -> ! {
+    pool::serve(handler, poll, None);
+    unreachable!("a persistent server has no idle deadline")
 }
 
-pub fn serve_until_idle(handler: &dyn Handler, poll: Duration, idle_timeout: Duration) -> usize {
+pub fn serve_until_idle(
+    handler: &(dyn Handler + Sync),
+    poll: Duration,
+    idle_timeout: Duration,
+) -> usize {
     let _ = ensure_ipc_dirs();
     serve_until_idle_prepared(handler, poll, idle_timeout)
 }
 
 /// Like [`serve_until_idle`] after [`ensure_ipc_dirs`] has already run.
 pub fn serve_until_idle_prepared(
-    handler: &dyn Handler,
+    handler: &(dyn Handler + Sync),
     poll: Duration,
     idle_timeout: Duration,
 ) -> usize {
-    let max_poll = MAX_IDLE_POLL.max(poll);
-    let mut current = poll;
-    let mut idle_since = Instant::now();
-    let mut processed_total = 0;
-
-    loop {
-        let processed = serve_once(handler);
-        if processed > 0 {
-            processed_total += processed;
-            current = poll;
-            idle_since = Instant::now();
-        } else if idle_since.elapsed() >= idle_timeout {
-            return processed_total;
-        } else {
-            current = (current * 2).min(max_poll);
-        }
-        std::thread::sleep(current.min(idle_timeout.saturating_sub(idle_since.elapsed())));
-    }
+    pool::serve(handler, poll, Some(idle_timeout))
 }
 
 /// Create the IPC tree. Called once at daemon startup and again only if the

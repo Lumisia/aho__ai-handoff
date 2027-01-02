@@ -51,6 +51,11 @@ pub struct Router {
     /// fallback fetch hits the network at most once per [`PROVIDER_USAGE_TTL_MS`]
     /// rather than on every tool use.
     provider_usage: Mutex<HashMap<&'static str, ProviderUsageEntry>>,
+    // Serialize cold misses per provider. Cache-only readers never wait for I/O.
+    codex_fetch: Mutex<()>,
+    claude_fetch: Mutex<()>,
+    // A retarget must not race the selection preceding a consume.
+    handoff: Mutex<()>,
 }
 
 /// One cached provider-usage reading (or a cached miss) for an agent.
@@ -74,6 +79,9 @@ impl Router {
             codex_rollouts: Mutex::new(HashMap::new()),
             rollout_cache: CodexRolloutCache::default(),
             provider_usage: Mutex::new(HashMap::new()),
+            codex_fetch: Mutex::new(()),
+            claude_fetch: Mutex::new(()),
+            handoff: Mutex::new(()),
         }
     }
 
@@ -125,14 +133,14 @@ impl Handler for Router {
         if req.kind == "checkpoint" {
             return handle_checkpoint(req, &self.checkpoint_episodes);
         }
-        if req.kind == "handoff_consume" {
-            return handle_handoff_consume(req);
-        }
-        if req.kind == "handoff_peek" {
-            return handle_handoff_peek(req);
-        }
-        if req.kind == "handoff_retarget" {
-            return handle_handoff_retarget(req);
+        if req.kind.starts_with("handoff_") {
+            let _guard = self.handoff.lock().unwrap_or_else(|p| p.into_inner());
+            return match req.kind.as_str() {
+                "handoff_consume" => handle_handoff_consume(req),
+                "handoff_peek" => handle_handoff_peek(req),
+                "handoff_retarget" => handle_handoff_retarget(req),
+                _ => degraded(&req.request_id, "unsupported_request"),
+            };
         }
         if req.kind != "hook_event" {
             return degraded(&req.request_id, "unsupported_request");
@@ -806,10 +814,11 @@ impl Router {
         now_ms: i64,
         allow_fetch: bool,
     ) -> Option<TriggerUsage> {
-        let (acct, key) = match agent {
-            AgentKind::Codex => (account::Agent::Codex, "codex"),
-            AgentKind::ClaudeCode => (account::Agent::Claude, "claude"),
+        let (acct, key, gate) = match agent {
+            AgentKind::Codex => (account::Agent::Codex, "codex", &self.codex_fetch),
+            AgentKind::ClaudeCode => (account::Agent::Claude, "claude", &self.claude_fetch),
         };
+        let _fetch = allow_fetch.then(|| gate.lock().unwrap_or_else(|p| p.into_inner()));
         {
             let cache = self
                 .provider_usage
@@ -829,7 +838,7 @@ impl Router {
         if !allow_fetch {
             return None;
         }
-        // Fetch outside the lock (network I/O).
+        // Never hold the shared cache lock during a network request.
         let usage = fetch_provider_trigger_usage(acct)
             .filter(|s| s.resets_at_ms.is_none_or(|reset| reset > now_ms));
         let mut cache = self
