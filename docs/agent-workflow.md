@@ -60,9 +60,14 @@ Claude Code와 Codex가 이 프로젝트에서 같은 기준으로 구현하고 
 | Tauri 네이티브 코드 | 대상 플랫폼에서 `cargo test -p ai-handoff-desktop`와 관련 프런트엔드 검증 |
 | 설치·배포·플러그인·스킬 | 관련 테스트와 `npm run validate:package`. 플랫폼 전용 스크립트는 해당 플랫폼에서 별도 확인한다. |
 
-CI는 Windows, Linux, macOS에서 `cargo test --workspace`를 실행한다.
-Linux 러너에는 Tauri의 GTK/WebKit 개발 의존성을 먼저 설치한다.
-프런트엔드 테스트·빌드는 Node.js 22와 24에서, 패키지 검증은 20과 22에서 별도로 실행한다.
+작업 브랜치의 PR은 `dev`를 대상으로 하고, 배포 PR은 `dev`에서 `master`로 보낸다.
+전체 CI 빌드는 `master` 푸시(병합 포함)에서만 실행한다. 작업 브랜치와 PR은 변경 범위에 맞게 로컬에서 먼저 검증한다.
+
+- [CI](../.github/workflows/ci.yml)는 Linux와 Windows에서 Rust 테스트·빌드와 Node.js 20·22 패키지 검증을 실행한다. Linux 러너에는 Tauri의 GTK/WebKit 개발 의존성을 먼저 설치한다. 프런트엔드 테스트·빌드는 Linux의 Node.js 22·24에서 실행한다.
+- [macOS CI](../.github/workflows/ci-macos.yml)는 별도 실행으로 분리하고 한 러너에서 Node.js 20·22 패키지 검증과 Rust 테스트·빌드를 처리한다. 세 운영체제 모두 `cargo test --workspace`를 실행한다.
+- [macOS 러너 재시도](../.github/workflows/retry-macos.yml)는 macOS CI와 릴리스가 실패로 끝난 뒤에 동작한다. 실패한 작업 모두에 러너와 실행 단계가 없고 GitHub가 호스팅 러너 배정 실패를 명시한 경우에만 최대 두 번 더 요청한다. 대기 중이거나 수동 취소된 실행, 컴파일·테스트 오류는 재시도하지 않는다. 기본 브랜치에 워크플로가 반영돼야 동작한다.
+- 워크플로 변경 시 `actionlint`, `python -m unittest discover -s scripts -p "test_*.py"`, `npm run validate:package`를 실행한다.
+
 워크플로를 바꾸면 이 설명도 함께 갱신한다.
 
 소스 빌드는 Rust stable(최소 1.89)을 사용한다. 계정 저장소의 프로세스 간 잠금은
