@@ -15,6 +15,7 @@ pub mod keychain;
 pub mod paths;
 pub mod process;
 pub mod redaction;
+mod rollout;
 pub mod secure_fs;
 pub mod sensor;
 pub mod statusline;
