@@ -1,6 +1,6 @@
 use ai_handoff_cli::commands::{handoff, hook};
 use ai_handoff_daemon::router::Router;
-use ai_handoff_ipc::server::serve_once;
+use ai_handoff_ipc::server::serve_until_idle_prepared;
 use std::io::Cursor;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -21,12 +21,12 @@ fn stop_then_peer_session_start_roundtrips_capsule() {
     std::env::set_var("AI_HANDOFF_HOME", home.path());
     ai_handoff_daemon::ensure_runtime_dirs().unwrap();
 
-    let _worker = std::thread::spawn(|| {
-        let router = Router::new();
-        loop {
-            serve_once(&router);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    let worker = std::thread::spawn(|| {
+        serve_until_idle_prepared(
+            &Router::new(),
+            Duration::from_millis(10),
+            Duration::from_secs(2),
+        )
     });
 
     let stop_payload = format!(
@@ -118,5 +118,6 @@ fn stop_then_peer_session_start_roundtrips_capsule() {
         consumed.consumption.state,
         ai_handoff_core::capsule::ConsumptionState::Consumed
     );
+    assert!(worker.join().unwrap() >= 4);
     std::env::remove_var("AI_HANDOFF_HOME");
 }

@@ -220,19 +220,15 @@ pub fn codex_status() -> Option<AccountStatus> {
 
 /// Parse the last `payload.rate_limits` line in a rollout file into a status.
 fn last_rate_limits(path: &Path) -> Option<AccountStatus> {
-    let text = std::fs::read_to_string(path).ok()?;
-    text.lines()
-        .rev()
-        .filter(|l| l.contains("\"rate_limits\""))
-        .find_map(|line| {
-            let value: Value = serde_json::from_str(line).ok()?;
-            parse_rate_limits(&value)
-        })
+    crate::rollout::latest(path, parse_rate_limits)
 }
 
 /// Extract an [`AccountStatus`] from a rollout record's `payload.rate_limits`.
-fn parse_rate_limits(record: &Value) -> Option<AccountStatus> {
-    let rl = record.get("payload")?.get("rate_limits")?;
+fn parse_rate_limits(record: &crate::rollout::Record) -> Option<AccountStatus> {
+    let rl = &record.payload.rate_limits;
+    if rl.is_null() {
+        return None;
+    }
     let window = |o: &Value| -> Option<RateWindow> {
         let used_percent = o.get("used_percent")?.as_f64()?;
         let window_minutes = o.get("window_minutes").and_then(Value::as_u64).unwrap_or(0);
@@ -244,8 +240,8 @@ fn parse_rate_limits(record: &Value) -> Option<AccountStatus> {
         })
     };
     let captured_at = record
-        .get("timestamp")
-        .and_then(Value::as_str)
+        .timestamp
+        .as_str()
         .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
         .map(|dt| dt.timestamp_millis());
     Some(AccountStatus {
@@ -1415,7 +1411,7 @@ mod tests {
                 "plan_type": "team"
             }}
         });
-        let status = parse_rate_limits(&line).expect("status");
+        let status = parse_rate_limits(&serde_json::from_value(line).unwrap()).expect("status");
         assert_eq!(status.plan_type.as_deref(), Some("team"));
         let five = status.five_hour.expect("5h");
         assert_eq!(five.used_percent, 100.0);
@@ -1430,7 +1426,7 @@ mod tests {
     #[test]
     fn parse_rate_limits_rejects_unrelated_records() {
         let line = serde_json::json!({ "payload": { "type": "message" } });
-        assert!(parse_rate_limits(&line).is_none());
+        assert!(parse_rate_limits(&serde_json::from_value(line).unwrap()).is_none());
     }
 
     fn write_codex_rollout(codex_home: &Path) {

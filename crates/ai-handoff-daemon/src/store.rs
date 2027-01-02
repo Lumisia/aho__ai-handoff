@@ -39,6 +39,9 @@ pub fn save_project_label(project_id: &str, cwd: &Path) -> std::io::Result<()> {
     let dir = paths::project_dir(project_id);
     ai_handoff_core::secure_fs::ensure_private_dir(&paths::store_dir())?;
     ai_handoff_core::secure_fs::ensure_private_dir(&dir)?;
+    // Different sessions may checkpoint the same project concurrently.
+    static LABEL_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LABEL_WRITE.lock().unwrap_or_else(|p| p.into_inner());
     ai_handoff_core::secure_fs::write_private_file(&dir.join("project.label"), label.as_bytes())
 }
 
