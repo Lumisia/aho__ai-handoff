@@ -22,54 +22,16 @@ const FIVE_HOUR_MS: i64 = 5 * 60 * 60 * 1000;
 const RESET_CLOCK_TOLERANCE_MS: i64 = 1000;
 
 pub fn used_percent_from_jsonl(path: &Path) -> Option<f64> {
-    let text = std::fs::read_to_string(path).ok()?;
-    text.lines()
-        .rev()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .find_map(parse_used_percent_line)
-}
-
-fn parse_used_percent_line(line: &str) -> Option<f64> {
-    let value: Value = serde_json::from_str(line).ok()?;
-    value
-        .get("payload")?
-        .get("rate_limits")?
-        .get("primary")?
-        .get("used_percent")?
-        .as_f64()
+    crate::rollout::latest(path, |row| {
+        row.payload
+            .rate_limits
+            .pointer("/primary/used_percent")?
+            .as_f64()
+    })
 }
 
 pub fn codex_trigger_usage_from_jsonl(path: &Path, now_ms: i64) -> Option<TriggerUsage> {
-    let text = std::fs::read_to_string(path).ok()?;
-    codex_trigger_usage_from_rollout(&text, path, now_ms)
-}
-
-fn codex_trigger_usage_from_rollout(text: &str, path: &Path, now_ms: i64) -> Option<TriggerUsage> {
-    let latest = text
-        .lines()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|value| {
-            value
-                .pointer("/payload/rate_limits/primary/used_percent")
-                .is_some()
-        })?;
-    let captured_at = latest
-        .get("timestamp")
-        .and_then(absolute_epoch_ms)
-        .or_else(|| {
-            let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-            Some(chrono::DateTime::<chrono::Utc>::from(modified).timestamp_millis())
-        })?
-        .min(now_ms);
-    let window = latest.pointer("/payload/rate_limits/primary")?;
-    trigger_window_usage(
-        window,
-        window.get("used_percent")?.as_f64()?,
-        captured_at,
-        now_ms,
-    )
+    resolve_codex_trigger_usage(&Value::Null, Some(path), None, &[], None, now_ms).usage
 }
 
 fn trigger_window_usage(
@@ -78,10 +40,23 @@ fn trigger_window_usage(
     captured_at: i64,
     now_ms: i64,
 ) -> Option<TriggerUsage> {
+    checked_trigger(
+        used_percent,
+        reset_at_ms(window, captured_at),
+        captured_at,
+        now_ms,
+    )
+}
+
+fn checked_trigger(
+    used_percent: f64,
+    resets_at_ms: Option<i64>,
+    captured_at: i64,
+    now_ms: i64,
+) -> Option<TriggerUsage> {
     if !used_percent.is_finite() || !(0.0..=100.0).contains(&used_percent) {
         return None;
     }
-    let resets_at_ms = reset_at_ms(window, captured_at);
     // Even without a reported reset, a five-hour-old observation cannot
     // establish that the current window is over its threshold.
     let expires = resets_at_ms.unwrap_or_else(|| captured_at.saturating_add(FIVE_HOUR_MS));
@@ -180,35 +155,146 @@ fn claude_scoped_five_hour_from_raw(raw: &Value, now_ms: i64) -> Option<ScopedFi
     )
 }
 
-fn codex_rollout_session_id(text: &str) -> Option<String> {
-    // A supplied transcript path or matching filename does not assert the
-    // rollout belongs to this session. Codex writes its identity in the header.
-    let header: Value =
-        serde_json::from_str(text.lines().find(|line| !line.trim().is_empty())?).ok()?;
-    if header.get("type")?.as_str()? != "session_meta" {
-        return None;
-    }
-    header.pointer("/payload/id")?.as_str().map(str::to_owned)
+// Cache only numbers. Re-evaluate expiry on every hook, including on hits.
+// An invalid latest sample shadows older samples of that kind.
+#[derive(Clone, Copy)]
+struct Reading {
+    used: Option<f64>,
+    timestamp: Option<i64>,
+    absolute: Option<i64>,
+    relative: Option<i64>,
 }
 
-fn codex_scoped_five_hour_from_rollout(text: &str, now_ms: i64) -> Option<ScopedFiveHourUsage> {
-    let latest = text
-        .lines()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|item| {
-            item.get("type").and_then(Value::as_str) == Some("event_msg")
-                && item.pointer("/payload/type").and_then(Value::as_str) == Some("token_count")
-                && item
-                    .pointer("/payload/rate_limits")
-                    .and_then(codex_main_five_hour)
-                    .is_some()
+impl Reading {
+    fn new(row: &crate::rollout::Record, primary: &Value) -> Self {
+        Self {
+            used: primary.get("used_percent").and_then(Value::as_f64),
+            timestamp: absolute_epoch_ms(&row.timestamp),
+            absolute: absolute_reset_at_ms(primary),
+            relative: reset_at_ms(primary, 0),
+        }
+    }
+
+    fn trigger(self, meta: &std::fs::Metadata, now: i64) -> Option<TriggerUsage> {
+        let captured = self
+            .timestamp
+            .or_else(|| {
+                Some(
+                    chrono::DateTime::<chrono::Utc>::from(meta.modified().ok()?).timestamp_millis(),
+                )
+            })?
+            .min(now);
+        let reset = self
+            .absolute
+            .or_else(|| self.relative.map(|ms| captured.saturating_add(ms)));
+        checked_trigger(self.used?, reset, captured, now)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Readings {
+    general: Option<Reading>,
+    scoped: Option<Reading>,
+}
+
+#[derive(Clone)]
+struct Cursor {
+    path: PathBuf,
+    session: String,
+    end: u64,
+    created: Option<std::time::SystemTime>,
+    modified: std::time::SystemTime,
+    boundary: [u8; 32],
+    readings: Readings,
+}
+
+/// Bounded per-daemon cache for append-only session logs. Never hold the
+/// cache lock across file I/O or share a cursor across session headers.
+#[derive(Default)]
+pub struct CodexRolloutCache(std::sync::Mutex<std::collections::VecDeque<Cursor>>);
+
+impl CodexRolloutCache {
+    fn read(
+        &self,
+        file: &mut crate::rollout::Rollout,
+        path: &Path,
+        session: Option<&str>,
+    ) -> std::io::Result<Readings> {
+        let len = file.meta.len();
+        let created = file.meta.created().ok();
+        let modified = file.meta.modified().ok();
+        let previous = session.and_then(|id| {
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .find(|c| {
+                    c.path == path
+                        && c.session == id
+                        && c.created == created
+                        && c.end <= len
+                        && modified.is_some_and(|m| {
+                            if c.end == len {
+                                m == c.modified
+                            } else {
+                                m >= c.modified
+                            }
+                        })
+                })
+                .cloned()
+        });
+        let mut floor = 0;
+        let mut old = Readings::default();
+        if let Some(c) = previous {
+            if file.boundary(c.end)? == Some(c.boundary) {
+                floor = c.end;
+                old = c.readings;
+            }
+        }
+        let mut found = Readings::default();
+        file.visit(floor, |row| {
+            let limits = &row.payload.rate_limits;
+            if found.general.is_none() {
+                if let Some(window) = limits
+                    .get("primary")
+                    .filter(|w| w.get("used_percent").is_some())
+                {
+                    found.general = Some(Reading::new(&row, window));
+                }
+            }
+            if session.is_some()
+                && found.scoped.is_none()
+                && row.kind == "event_msg"
+                && row.payload.kind == "token_count"
+            {
+                if let Some(window) = codex_main_five_hour(limits) {
+                    found.scoped = Some(Reading::new(&row, window));
+                }
+            }
+            found.general.is_some() && (session.is_none() || found.scoped.is_some())
         })?;
-    codex_scoped_five_hour_usage(
-        codex_main_five_hour(latest.pointer("/payload/rate_limits")?)?,
-        latest.get("timestamp").and_then(absolute_epoch_ms)?,
-        now_ms,
-    )
+        found.general = found.general.or(old.general);
+        found.scoped = found.scoped.or(old.scoped);
+        if let (Some(id), Some(modified)) = (session, modified) {
+            // An unfinished line can become valid on the next append.
+            let boundary = file.boundary(len)?;
+            let mut cache = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            cache.retain(|c| c.path != path);
+            if let Some(boundary) = boundary {
+                cache.push_front(Cursor {
+                    path: path.to_owned(),
+                    session: id.to_owned(),
+                    end: len,
+                    created,
+                    modified,
+                    boundary,
+                    readings: found,
+                });
+                cache.truncate(64);
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// The Codex rollout roots: `<CODEX_HOME>/sessions` and
@@ -293,28 +379,36 @@ pub struct CodexUsageResolution {
 impl CodexUsageResolution {
     fn read_rollout(
         &mut self,
+        cache: &CodexRolloutCache,
         path: &Path,
         source: &'static str,
         session_id: Option<&str>,
         now_ms: i64,
     ) -> bool {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Ok(mut file) = crate::rollout::Rollout::open(path) else {
+            return false;
+        };
+        let session =
+            session_id.filter(|id| file.session_id().ok().flatten().as_deref() == Some(*id));
+        let Ok(samples) = cache.read(&mut file, path, session) else {
             return false;
         };
         if self.usage.is_none() {
-            if let Some(usage) = codex_trigger_usage_from_rollout(&text, path, now_ms) {
+            if let Some(usage) = samples
+                .general
+                .and_then(|sample| sample.trigger(&file.meta, now_ms))
+            {
                 self.usage = Some(usage);
                 self.source = Some(source);
                 self.rollout_path = Some(path.to_path_buf());
             }
         }
-        let scoped_to_session = session_id.is_some_and(|session_id| {
-            codex_rollout_session_id(&text).as_deref() == Some(session_id)
-        });
-        if scoped_to_session && self.scoped_five_hour.is_none() {
-            self.scoped_five_hour = codex_scoped_five_hour_from_rollout(&text, now_ms);
+        if self.scoped_five_hour.is_none() {
+            self.scoped_five_hour = samples.scoped.and_then(|sample| {
+                scoped_usage(sample.used?, sample.absolute?, sample.timestamp?, now_ms)
+            });
         }
-        scoped_to_session
+        session.is_some()
     }
 
     fn complete(&self) -> bool {
@@ -337,82 +431,108 @@ pub fn resolve_codex_trigger_usage(
     cached_rollout: Option<&Path>,
     now_ms: i64,
 ) -> CodexUsageResolution {
-    let session_id = session_id.map(str::trim).filter(|id| !id.is_empty());
-    let usage = codex_trigger_usage_from_raw(raw, now_ms);
-    let mut result = CodexUsageResolution {
-        usage,
-        source: usage.map(|_| "raw-rate-limits"),
-        ..Default::default()
-    };
-    if session_id.is_some() {
-        result.scoped_five_hour = raw_rate_limits(raw)
-            .and_then(codex_main_five_hour)
-            .zip(observation_timestamp(raw))
-            .and_then(|(window, captured_at_ms)| {
-                codex_scoped_five_hour_usage(window, captured_at_ms, now_ms)
-            });
-    }
-    if result.complete() || (result.usage.is_some() && session_id.is_none()) {
-        return result;
-    }
-
-    let mut reasons = vec!["no-raw-rate-limits"];
-    match transcript_path {
-        Some(path) => {
-            let scoped = result.read_rollout(path, "transcript-path", session_id, now_ms);
-            if result.usage.is_some()
-                && (result.scoped_five_hour.is_some() || scoped || session_id.is_none())
-            {
-                return result;
-            }
-            if result.usage.is_none() {
-                reasons.push("transcript-no-rate-limits");
-            }
-        }
-        None => reasons.push("no-transcript-path"),
-    }
-
-    if let Some(session_id) = session_id {
-        let rollout = cached_rollout
-            .filter(|path| path.is_file())
-            .map(Path::to_path_buf)
-            .or_else(|| find_codex_rollout(sessions_dirs, session_id));
-        match rollout {
-            Some(path) => {
-                if Some(path.as_path()) != transcript_path {
-                    result.read_rollout(&path, "session-rollout", Some(session_id), now_ms);
-                }
-                if result.usage.is_none() {
-                    reasons.push("rollout-no-rate-limits");
-                }
-            }
-            None => {
-                reasons.push("session-rollout-not-found");
-            }
-        }
-    } else {
-        reasons.push("no-session-id");
-    }
-    if result.usage.is_some() {
-        return result;
-    }
-
-    match find_latest_codex_rollout(sessions_dirs) {
-        Some(path) => {
-            result.read_rollout(&path, "latest-rollout", None, now_ms);
-            if result.usage.is_none() {
-                result.rollout_path = Some(path);
-                reasons.push("latest-rollout-no-rate-limits");
-            }
-        }
-        None => reasons.push("latest-rollout-not-found"),
-    }
-    if result.usage.is_none() {
-        result.unknown_reasons = reasons;
-    }
-    result
+    CodexRolloutCache::default().resolve(
+        raw,
+        transcript_path,
+        session_id,
+        sessions_dirs,
+        cached_rollout,
+        now_ms,
+    )
 }
 
+impl CodexRolloutCache {
+    pub fn resolve(
+        &self,
+        raw: &Value,
+        transcript_path: Option<&Path>,
+        session_id: Option<&str>,
+        sessions_dirs: &[PathBuf],
+        cached_rollout: Option<&Path>,
+        now_ms: i64,
+    ) -> CodexUsageResolution {
+        let session_id = session_id.map(str::trim).filter(|id| !id.is_empty());
+        let usage = codex_trigger_usage_from_raw(raw, now_ms);
+        let mut result = CodexUsageResolution {
+            usage,
+            source: usage.map(|_| "raw-rate-limits"),
+            ..Default::default()
+        };
+        if session_id.is_some() {
+            result.scoped_five_hour = raw_rate_limits(raw)
+                .and_then(codex_main_five_hour)
+                .zip(observation_timestamp(raw))
+                .and_then(|(window, captured_at_ms)| {
+                    codex_scoped_five_hour_usage(window, captured_at_ms, now_ms)
+                });
+        }
+        if result.complete() || (result.usage.is_some() && session_id.is_none()) {
+            return result;
+        }
+
+        let mut reasons = vec!["no-raw-rate-limits"];
+        match transcript_path {
+            Some(path) => {
+                let scoped = result.read_rollout(self, path, "transcript-path", session_id, now_ms);
+                if result.usage.is_some()
+                    && (result.scoped_five_hour.is_some() || scoped || session_id.is_none())
+                {
+                    return result;
+                }
+                if result.usage.is_none() {
+                    reasons.push("transcript-no-rate-limits");
+                }
+            }
+            None => reasons.push("no-transcript-path"),
+        }
+
+        if let Some(session_id) = session_id {
+            let rollout = cached_rollout
+                .filter(|path| path.is_file())
+                .map(Path::to_path_buf)
+                .or_else(|| find_codex_rollout(sessions_dirs, session_id));
+            match rollout {
+                Some(path) => {
+                    if Some(path.as_path()) != transcript_path {
+                        result.read_rollout(
+                            self,
+                            &path,
+                            "session-rollout",
+                            Some(session_id),
+                            now_ms,
+                        );
+                    }
+                    if result.usage.is_none() {
+                        reasons.push("rollout-no-rate-limits");
+                    }
+                }
+                None => {
+                    reasons.push("session-rollout-not-found");
+                }
+            }
+        } else {
+            reasons.push("no-session-id");
+        }
+        if result.usage.is_some() {
+            return result;
+        }
+
+        match find_latest_codex_rollout(sessions_dirs) {
+            Some(path) => {
+                result.read_rollout(self, &path, "latest-rollout", None, now_ms);
+                if result.usage.is_none() {
+                    result.rollout_path = Some(path);
+                    reasons.push("latest-rollout-no-rate-limits");
+                }
+            }
+            None => reasons.push("latest-rollout-not-found"),
+        }
+        if result.usage.is_none() {
+            result.unknown_reasons = reasons;
+        }
+        result
+    }
+}
 fn absolute_reset_at_ms(window: &Value) -> Option<i64> {
     for key in [
         "resets_at_ms",
@@ -928,6 +1048,102 @@ mod tests {
     // -----------------------------------------------------------------------
     // Codex JSONL tests (unchanged)
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn rollout_tail_handles_split_records_and_partial_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let now = 1_750_000_100_000_i64;
+        let header = "\r\n{\"type\":\"session_meta\",\"payload\":{\"id\":\"own\"}}\r\n";
+        let sample = serde_json::json!({
+            "type":"event_msg", "timestamp":now, "payload":{"type":"token_count",
+            "rate_limits":{"limit_id":"codex","primary":{"window_minutes":300,
+            "used_percent":42.0,"resets_at_ms":now+5000}}}
+        });
+        let filler = serde_json::json!({"text":"한".repeat(70_000)});
+        let text = format!(
+            "{header}{sample}\r\n{filler}\r\n{}\r\n{{\"type\":",
+            rate_limits_line(55.0)
+        );
+        std::fs::write(&path, text).unwrap();
+        let r = resolve_codex_trigger_usage(&Value::Null, Some(&path), Some("own"), &[], None, now);
+        assert_eq!(r.usage.unwrap().used_percent, 55.0);
+        assert_eq!(r.scoped_five_hour.unwrap().used_percent, 42.0);
+        assert_eq!(used_percent_from_jsonl(&path), Some(55.0));
+    }
+
+    #[test]
+    fn rollout_cursor_keeps_latest_per_bucket_and_expires_on_cache_hit() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let now = 1_750_000_100_000_i64;
+        let sample = |pct| {
+            serde_json::json!({
+                "type":"event_msg", "timestamp":now, "payload":{"type":"token_count",
+                "rate_limits":{"limit_id":"codex","primary":{"window_minutes":300,
+                "used_percent":pct,"resets_at_ms":now+5000}}}
+            })
+        };
+        let header = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"own\"}}\n";
+        let cache = CodexRolloutCache::default();
+        let check = |time| {
+            let args = (&Value::Null, Some(path.as_path()), Some("own"));
+            let got = cache.resolve(args.0, args.1, args.2, &[], None, time);
+            assert_eq!(
+                got,
+                resolve_codex_trigger_usage(args.0, args.1, args.2, &[], None, time)
+            );
+            got
+        };
+        let append = |s: &str| {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(s.as_bytes())
+                .unwrap()
+        };
+        std::fs::write(&path, format!("{header}{}\n", sample(33))).unwrap();
+        assert_eq!(check(now).scoped_five_hour.unwrap().used_percent, 33.0);
+        assert_eq!(cache.0.lock().unwrap().len(), 1);
+        assert!(check(now + 5000).usage.is_none());
+        append(&rate_limits_line(77.0));
+        let r = check(now);
+        assert_eq!(r.usage.unwrap().used_percent, 77.0);
+        assert_eq!(r.scoped_five_hour.unwrap().used_percent, 33.0);
+        let next = sample(44).to_string();
+        append(&next[..20]);
+        check(now);
+        append(&next[20..]);
+        assert_eq!(check(now).scoped_five_hour.unwrap().used_percent, 44.0);
+        append("\n");
+        check(now);
+        std::fs::write(&path, format!("{header}{}\n", sample(12))).unwrap();
+        assert_eq!(check(now).usage.unwrap().used_percent, 12.0);
+        std::fs::write(
+            &path,
+            format!("{header}{}\n{}\n", sample(99), "{}".repeat(300)),
+        )
+        .unwrap();
+        assert_eq!(check(now).usage.unwrap().used_percent, 99.0);
+        std::fs::write(
+            &path,
+            format!("{}{}\n", header.replace("own", "new"), sample(11)),
+        )
+        .unwrap();
+        assert!(check(now).scoped_five_hour.is_none());
+    }
+
+    #[test]
+    fn rollout_tail_does_not_decode_unrelated_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let mut bytes = vec![0xff; 256 * 1024];
+        bytes.extend_from_slice(format!("\n{}", rate_limits_line(15.0)).as_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(used_percent_from_jsonl(&path), Some(15.0));
+    }
 
     #[test]
     fn jsonl_missing_file_is_none() {

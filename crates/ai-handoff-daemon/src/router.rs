@@ -22,7 +22,7 @@ use ai_handoff_core::{
     redaction::redact,
     sensor::{
         claude_scoped_five_hour_usage, claude_trigger_usage, claude_trigger_usage_from_raw,
-        codex_sessions_dirs, resolve_codex_trigger_usage, TriggerUsage,
+        codex_sessions_dirs, CodexRolloutCache, TriggerUsage,
     },
     trigger::{evaluate_trigger, TriggerAction, TriggerMode},
 };
@@ -46,6 +46,7 @@ pub struct Router {
     /// Resolved Codex rollout files by session id, so the sessions-directory
     /// walk runs at most once per session instead of on every hook event.
     codex_rollouts: Mutex<HashMap<String, PathBuf>>,
+    rollout_cache: CodexRolloutCache,
     /// TTL-cached provider usage per agent ("codex"/"claude"), so the hook-time
     /// fallback fetch hits the network at most once per [`PROVIDER_USAGE_TTL_MS`]
     /// rather than on every tool use.
@@ -71,6 +72,7 @@ impl Router {
             checkpoint_episodes: EpisodeStore::new(ai_handoff_core::paths::home()),
             session_marks: Mutex::new(Deduper::new(1024)),
             codex_rollouts: Mutex::new(HashMap::new()),
+            rollout_cache: CodexRolloutCache::default(),
             provider_usage: Mutex::new(HashMap::new()),
         }
     }
@@ -537,7 +539,7 @@ impl Router {
                         .get(sid)
                         .cloned()
                 });
-                let resolution = resolve_codex_trigger_usage(
+                let resolution = self.rollout_cache.resolve(
                     &normalized.raw,
                     normalized.transcript_path.as_deref(),
                     session_id,
